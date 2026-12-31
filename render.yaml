@@ -8,4 +8,4 @@ services:
     healthCheckPath: /health
     envVars:
       - key: MAX_ROOM_SIZE
-        value: "10"
+        value: "20"

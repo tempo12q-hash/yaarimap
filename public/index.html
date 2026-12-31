@@ -23,7 +23,7 @@
         <img src="/icons/logo.jpg" alt="YaariMap logo" class="brand-logo" />
         <div>
           <h1>YaariMap</h1>
-          <p class="subtitle">5–10 friends ke liye group chat, calls & live location</p>
+          <p class="subtitle">20 friends tak group chat, private DM, calls & live location</p>
         </div>
       </div>
 
@@ -74,7 +74,7 @@
             </button>
           </div>
           <div class="header-meta">
-            <span id="online-count">1/10 online</span>
+            <span id="online-count">1/20 online</span>
             <span id="connection-dot" class="status-dot online"></span>
           </div>
         </div>
@@ -107,6 +107,14 @@
     <main class="tab-content">
       <!-- CHAT TAB -->
       <div id="tab-chat" class="tab-panel active">
+        <div id="dm-bar" class="dm-bar" hidden>
+          <button type="button" id="dm-back-btn" class="dm-back-btn">← Group</button>
+          <div class="dm-bar-info">
+            <span id="dm-bar-avatar" class="dm-bar-avatar">A</span>
+            <span id="dm-bar-name">Private Chat</span>
+            <span class="dm-badge-pill">Private</span>
+          </div>
+        </div>
         <div id="messages-container" class="messages-container"></div>
         <div id="typing-indicator" class="typing-indicator" hidden></div>
 
@@ -146,7 +154,7 @@
           <div class="invite-card">
             <div>
               <div class="invite-title">Friends ko invite karein</div>
-              <div class="invite-sub">Room code share karein ya seedhe link bhejein (max 10 friends).</div>
+              <div class="invite-sub">Room code share karein ya seedhe link bhejein (max 20 friends).</div>
             </div>
             <button type="button" id="friends-invite-btn" class="btn btn-primary btn-sm">Link Copy</button>
           </div>
@@ -172,7 +180,10 @@
         <span>Map</span>
       </button>
       <button type="button" class="nav-btn" data-tab="friends">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span id="friends-unread-badge" class="nav-unread-badge" hidden>0</span>
+        </span>
         <span>Friends</span>
       </button>
     </nav>

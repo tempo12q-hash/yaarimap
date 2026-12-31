@@ -34,8 +34,11 @@
     selfId: null,
     self: null,
     roomCode: "",
-    maxSize: 10,
+    maxSize: 20,
     members: [],
+    groupMessages: [],
+    activeDmPeer: null, // null = Group Chat, or { deviceId, name, color }
+    unreadDms: new Map(), // peerDeviceId -> count
     selectedColor: AVATAR_COLORS[0],
     sharingLocation: false,
     watchId: null,
@@ -83,6 +86,11 @@
     activeCallText: document.getElementById("active-call-text"),
     joinActiveCallBtn: document.getElementById("join-active-call-btn"),
     messagesContainer: document.getElementById("messages-container"),
+    dmBar: document.getElementById("dm-bar"),
+    dmBackBtn: document.getElementById("dm-back-btn"),
+    dmBarAvatar: document.getElementById("dm-bar-avatar"),
+    dmBarName: document.getElementById("dm-bar-name"),
+    friendsUnreadBadge: document.getElementById("friends-unread-badge"),
     typingIndicator: document.getElementById("typing-indicator"),
     chatForm: document.getElementById("chat-form"),
     chatInput: document.getElementById("chat-input"),
@@ -304,9 +312,12 @@
         el.joinScreen.hidden = true;
         el.appScreen.hidden = false;
 
-        el.messagesContainer.innerHTML = "";
-        (res.messages || []).forEach(appendMessage);
-        scrollChatToBottom(true);
+        state.groupMessages = res.messages || [];
+        if (!state.activeDmPeer) {
+          el.messagesContainer.innerHTML = "";
+          state.groupMessages.forEach(appendMessage);
+          scrollChatToBottom(true);
+        }
 
         renderMembers();
         updateActiveCallBanner(res.activeCall || null);
@@ -329,6 +340,11 @@
     localStorage.removeItem("yaarimap_joined");
     state.roomCode = "";
     state.members = [];
+    state.groupMessages = [];
+    state.activeDmPeer = null;
+    state.unreadDms.clear();
+    el.dmBar.hidden = true;
+    updateUnreadBadge();
     state.typingUsers.clear();
     updateTypingUI();
     updateActiveCallBanner(null);
@@ -363,6 +379,61 @@
     }
   }
 
+  function updateUnreadBadge() {
+    let total = 0;
+    state.unreadDms.forEach((n) => (total += n));
+    if (total > 0) {
+      el.friendsUnreadBadge.textContent = total > 99 ? "99+" : String(total);
+      el.friendsUnreadBadge.hidden = false;
+    } else {
+      el.friendsUnreadBadge.hidden = true;
+    }
+  }
+
+  function openDmChat(member) {
+    if (!member || !member.deviceId || member.deviceId === state.deviceId) return;
+    state.activeDmPeer = {
+      deviceId: member.deviceId,
+      name: member.name,
+      color: member.color || "#16a34a",
+    };
+    state.unreadDms.delete(member.deviceId);
+    updateUnreadBadge();
+
+    el.dmBarAvatar.textContent = getInitials(member.name);
+    el.dmBarAvatar.style.background = state.activeDmPeer.color;
+    el.dmBarName.textContent = member.name;
+    el.dmBar.hidden = false;
+    el.chatInput.placeholder = `${member.name} ko private message...`;
+    el.typingIndicator.hidden = true;
+
+    el.messagesContainer.innerHTML = "";
+    switchTab("chat");
+
+    socket.emit("dm:open", { peerDeviceId: member.deviceId }, (res) => {
+      if (!res || !res.ok) {
+        return showToast(res?.error || "Private chat nahi khuli.");
+      }
+      if (state.activeDmPeer?.deviceId !== member.deviceId) return;
+      el.messagesContainer.innerHTML = "";
+      (res.messages || []).forEach(appendMessage);
+      scrollChatToBottom(true);
+    });
+
+    renderMembers();
+  }
+
+  function backToGroupChat() {
+    state.activeDmPeer = null;
+    el.dmBar.hidden = true;
+    el.chatInput.placeholder = "Message likhein...";
+    el.messagesContainer.innerHTML = "";
+    state.groupMessages.forEach(appendMessage);
+    scrollChatToBottom(true);
+    updateTypingUI();
+    renderMembers();
+  }
+
   // Chat rendering (XSS-safe)
   function appendMessage(msg) {
     const row = document.createElement("div");
@@ -377,7 +448,9 @@
       return;
     }
 
-    const isSelf = msg.senderId === state.selfId;
+    const isSelf =
+      msg.senderId === state.selfId ||
+      (Boolean(msg.senderDeviceId) && msg.senderDeviceId === state.deviceId);
     row.className = `msg-row ${isSelf ? "self" : "other"}`;
 
     if (!isSelf) {
@@ -506,11 +579,20 @@
         return showToast(data.error || "Upload fail ho gaya.");
       }
 
-      socket.emit("chat:send-media", {
-        url: data.url,
-        mediaType: data.mediaType,
-        caption: el.chatInput.value.trim(),
-      });
+      if (state.activeDmPeer) {
+        socket.emit("dm:send-media", {
+          peerDeviceId: state.activeDmPeer.deviceId,
+          url: data.url,
+          mediaType: data.mediaType,
+          caption: el.chatInput.value.trim(),
+        });
+      } else {
+        socket.emit("chat:send-media", {
+          url: data.url,
+          mediaType: data.mediaType,
+          caption: el.chatInput.value.trim(),
+        });
+      }
       el.chatInput.value = "";
     } catch {
       showToast("Network error: upload nahi hua.");
@@ -557,13 +639,37 @@
       info.appendChild(textWrap);
       card.appendChild(info);
 
+      const actions = document.createElement("div");
+      actions.className = "friend-actions";
+
+      if (m.id !== state.selfId && m.deviceId) {
+        const unread = state.unreadDms.get(m.deviceId) || 0;
+        if (unread > 0) {
+          const pill = document.createElement("span");
+          pill.className = "unread-pill";
+          pill.textContent = unread > 99 ? "99+" : String(unread);
+          actions.appendChild(pill);
+        }
+
+        const chatBtn = document.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "btn btn-primary btn-sm";
+        chatBtn.textContent = "Chat";
+        chatBtn.addEventListener("click", () => openDmChat(m));
+        actions.appendChild(chatBtn);
+      }
+
       if (m.sharingLocation && m.location) {
         const viewBtn = document.createElement("button");
         viewBtn.type = "button";
         viewBtn.className = "btn btn-secondary btn-sm";
         viewBtn.textContent = "Map";
         viewBtn.addEventListener("click", () => focusMember(m));
-        card.appendChild(viewBtn);
+        actions.appendChild(viewBtn);
+      }
+
+      if (actions.children.length > 0) {
+        card.appendChild(actions);
       }
 
       el.friendsList.appendChild(card);
@@ -816,11 +922,25 @@
     }
   }
 
-  function sendOneTapLocationPin() {
-    if (state.lastCoords) {
-      socket.emit("chat:share-location-pin", state.lastCoords, (res) => {
+  function emitLocationPin(coords) {
+    if (state.activeDmPeer) {
+      socket.emit(
+        "dm:share-location-pin",
+        { ...coords, peerDeviceId: state.activeDmPeer.deviceId },
+        (res) => {
+          if (!res?.ok) showToast(res?.error || "Pin share nahi ho paaya.");
+        }
+      );
+    } else {
+      socket.emit("chat:share-location-pin", coords, (res) => {
         if (!res?.ok) showToast(res?.error || "Pin share nahi ho paaya.");
       });
+    }
+  }
+
+  function sendOneTapLocationPin() {
+    if (state.lastCoords) {
+      emitLocationPin(state.lastCoords);
       return;
     }
     if (!navigator.geolocation) {
@@ -836,9 +956,7 @@
           accuracy: pos.coords.accuracy,
         };
         state.lastCoords = coords;
-        socket.emit("chat:share-location-pin", coords, (res) => {
-          if (!res?.ok) showToast(res?.error || "Pin share nahi ho paaya.");
-        });
+        emitLocationPin(coords);
       },
       () => showToast("Location access allow karein."),
       { enableHighAccuracy: true, timeout: 12000 }
@@ -1135,6 +1253,7 @@
   });
 
   el.leaveRoomBtn.addEventListener("click", leaveRoom);
+  el.dmBackBtn.addEventListener("click", backToGroupChat);
   el.copyInviteBtn.addEventListener("click", copyInviteLink);
   el.friendsInviteBtn.addEventListener("click", copyInviteLink);
   el.sendPinBtn.addEventListener("click", sendOneTapLocationPin);
@@ -1149,9 +1268,19 @@
     const text = el.chatInput.value.trim();
     if (!text) return;
 
-    socket.emit("chat:send", { text }, (res) => {
-      if (!res?.ok) showToast(res?.error || "Message send nahi hua.");
-    });
+    if (state.activeDmPeer) {
+      socket.emit(
+        "dm:send",
+        { peerDeviceId: state.activeDmPeer.deviceId, text },
+        (res) => {
+          if (!res?.ok) showToast(res?.error || "Message send nahi hua.");
+        }
+      );
+    } else {
+      socket.emit("chat:send", { text }, (res) => {
+        if (!res?.ok) showToast(res?.error || "Message send nahi hua.");
+      });
+    }
     el.chatInput.value = "";
     socket.emit("chat:typing", false);
   });
@@ -1181,8 +1310,47 @@
   });
 
   socket.on("chat:message", (msg) => {
-    appendMessage(msg);
-    scrollChatToBottom(msg.senderId === state.selfId);
+    state.groupMessages.push(msg);
+    if (state.groupMessages.length > 200) {
+      state.groupMessages.splice(0, state.groupMessages.length - 200);
+    }
+    if (!state.activeDmPeer) {
+      appendMessage(msg);
+      scrollChatToBottom(msg.senderId === state.selfId);
+    }
+  });
+
+  socket.on("dm:message", (msg) => {
+    const otherDeviceId =
+      msg.senderDeviceId === state.deviceId
+        ? msg.recipientDeviceId
+        : msg.senderDeviceId;
+
+    const viewingThisDm =
+      state.activeTab === "chat" &&
+      state.activeDmPeer &&
+      state.activeDmPeer.deviceId === otherDeviceId;
+
+    if (viewingThisDm) {
+      appendMessage(msg);
+      scrollChatToBottom(
+        msg.senderId === state.selfId || msg.senderDeviceId === state.deviceId
+      );
+    } else if (msg.senderDeviceId !== state.deviceId) {
+      const prev = state.unreadDms.get(otherDeviceId) || 0;
+      state.unreadDms.set(otherDeviceId, prev + 1);
+      updateUnreadBadge();
+      renderMembers();
+      const preview =
+        msg.type === "media"
+          ? msg.mediaType === "video"
+            ? "Video bheji"
+            : "Photo bheji"
+          : msg.type === "location"
+          ? "Location pin bheja"
+          : msg.text.slice(0, 40);
+      showToast(`💬 ${msg.senderName} (Private): ${preview}`);
+    }
   });
 
   socket.on("chat:typing", ({ id, name, isTyping }) => {

@@ -10,7 +10,7 @@ const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_ROOM_SIZE = Number(process.env.MAX_ROOM_SIZE) || 10;
+const MAX_ROOM_SIZE = Number(process.env.MAX_ROOM_SIZE) || 20;
 const MAX_HISTORY = 200;
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 
@@ -155,11 +155,34 @@ function getOrCreateRoom(code) {
     rooms.set(code, {
       members: new Map(),
       messages: [],
+      dmMessages: new Map(),
       joinedDeviceIds: new Set(),
       activeCall: null,
     });
   }
   return rooms.get(code);
+}
+
+function getDmKey(a, b) {
+  return [String(a || ""), String(b || "")].sort().join("::");
+}
+
+function pushDmMessage(room, key, msg) {
+  if (!room.dmMessages.has(key)) {
+    room.dmMessages.set(key, []);
+  }
+  const list = room.dmMessages.get(key);
+  list.push(msg);
+  if (list.length > MAX_HISTORY) {
+    list.splice(0, list.length - MAX_HISTORY);
+  }
+}
+
+function findMemberByDeviceId(room, targetDeviceId) {
+  for (const m of room.members.values()) {
+    if (m.deviceId === targetDeviceId) return m;
+  }
+  return null;
 }
 
 function pushMessage(room, msg) {
@@ -172,6 +195,7 @@ function pushMessage(room, msg) {
 function serializeMembers(room) {
   return Array.from(room.members.values()).map((m) => ({
     id: m.id,
+    deviceId: m.deviceId,
     name: m.name,
     color: m.color,
     sharingLocation: Boolean(m.location),
@@ -386,6 +410,157 @@ io.on("connection", (socket) => {
 
     pushMessage(room, message);
     io.to(currentRoomCode).emit("chat:message", message);
+    respond({ ok: true });
+  });
+
+  // ===== 1-ON-1 PRIVATE CHAT (WhatsApp style DM) =====
+  socket.on("dm:open", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const targetDeviceId = sanitizeDeviceId(payload.peerDeviceId);
+    if (!targetDeviceId || targetDeviceId === member.deviceId) {
+      return respond({ ok: false, error: "Invalid friend." });
+    }
+
+    const key = getDmKey(member.deviceId, targetDeviceId);
+    const history = room.dmMessages.get(key) || [];
+    respond({ ok: true, peerDeviceId: targetDeviceId, messages: history });
+  });
+
+  socket.on("dm:send", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const targetDeviceId = sanitizeDeviceId(payload.peerDeviceId);
+    if (!targetDeviceId || targetDeviceId === member.deviceId) {
+      return respond({ ok: false, error: "Invalid friend." });
+    }
+
+    const text = String(payload.text || "").trim().slice(0, 1000);
+    if (!text) return respond({ ok: false, error: "Message khali hai." });
+
+    const key = getDmKey(member.deviceId, targetDeviceId);
+    const message = {
+      id: `dm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "text",
+      isDm: true,
+      senderId: member.id,
+      senderDeviceId: member.deviceId,
+      senderName: member.name,
+      senderColor: member.color,
+      recipientDeviceId: targetDeviceId,
+      text,
+      timestamp: Date.now(),
+    };
+
+    pushDmMessage(room, key, message);
+    socket.emit("dm:message", message);
+    const targetMember = findMemberByDeviceId(room, targetDeviceId);
+    if (targetMember && targetMember.id !== socket.id) {
+      io.to(targetMember.id).emit("dm:message", message);
+    }
+    respond({ ok: true, id: message.id });
+  });
+
+  socket.on("dm:send-media", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const targetDeviceId = sanitizeDeviceId(payload.peerDeviceId);
+    const url = String(payload.url || "");
+    const mediaType = payload.mediaType === "video" ? "video" : "image";
+    const caption = String(payload.caption || "").trim().slice(0, 300);
+
+    if (!targetDeviceId || targetDeviceId === member.deviceId) {
+      return respond({ ok: false, error: "Invalid friend." });
+    }
+    if (!/^\/uploads\/[a-zA-Z0-9._-]+$/.test(url)) {
+      return respond({ ok: false, error: "Invalid media URL." });
+    }
+
+    const key = getDmKey(member.deviceId, targetDeviceId);
+    const message = {
+      id: `dmm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "media",
+      mediaType,
+      url,
+      caption,
+      isDm: true,
+      senderId: member.id,
+      senderDeviceId: member.deviceId,
+      senderName: member.name,
+      senderColor: member.color,
+      recipientDeviceId: targetDeviceId,
+      timestamp: Date.now(),
+    };
+
+    pushDmMessage(room, key, message);
+    socket.emit("dm:message", message);
+    const targetMember = findMemberByDeviceId(room, targetDeviceId);
+    if (targetMember && targetMember.id !== socket.id) {
+      io.to(targetMember.id).emit("dm:message", message);
+    }
+    respond({ ok: true, id: message.id });
+  });
+
+  socket.on("dm:share-location-pin", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const targetDeviceId = sanitizeDeviceId(payload.peerDeviceId);
+    const lat = Number(payload.lat);
+    const lng = Number(payload.lng);
+    const accuracy = Number.isFinite(Number(payload.accuracy))
+      ? Math.round(Number(payload.accuracy))
+      : null;
+
+    if (!targetDeviceId || targetDeviceId === member.deviceId) {
+      return respond({ ok: false, error: "Invalid friend." });
+    }
+    if (!isValidCoords(lat, lng)) {
+      return respond({ ok: false, error: "Valid location nahi mili." });
+    }
+
+    const key = getDmKey(member.deviceId, targetDeviceId);
+    const message = {
+      id: `dml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "location",
+      isDm: true,
+      senderId: member.id,
+      senderDeviceId: member.deviceId,
+      senderName: member.name,
+      senderColor: member.color,
+      recipientDeviceId: targetDeviceId,
+      lat,
+      lng,
+      accuracy,
+      text: "Apni current location share ki",
+      timestamp: Date.now(),
+    };
+
+    pushDmMessage(room, key, message);
+    socket.emit("dm:message", message);
+    const targetMember = findMemberByDeviceId(room, targetDeviceId);
+    if (targetMember && targetMember.id !== socket.id) {
+      io.to(targetMember.id).emit("dm:message", message);
+    }
     respond({ ok: true });
   });
 

@@ -1,0 +1,112 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Live HTTPS server URL (e.g. https://yaarimap.onrender.com)"
+        required: true
+        type: string
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-apk:
+    if: github.event_name == 'workflow_dispatch' || vars.YAARIMAP_SERVER_URL != ''
+    runs-on: ubuntu-latest
+    env:
+      INPUT_SERVER_URL: ${{ github.event.inputs.server_url }}
+      VAR_SERVER_URL: ${{ vars.YAARIMAP_SERVER_URL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install project dependencies
+        run: pnpm install
+
+      - name: Install Capacitor (CI only)
+        run: pnpm add -D @capacitor/core @capacitor/cli @capacitor/android
+
+      - name: Configure server URL in capacitor.config.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+            const candidate = (process.env.INPUT_SERVER_URL || process.env.VAR_SERVER_URL || cfg.server?.url || "").trim().replace(/\/+$/, "");
+            if (!candidate || candidate.includes("YOUR-LIVE-SERVER")) {
+              console.error("ERROR: Please provide your live HTTPS server URL via workflow_dispatch input or YAARIMAP_SERVER_URL repository variable.");
+              process.exit(1);
+            }
+            if (!/^https:\/\//i.test(candidate)) {
+              console.error("ERROR: Server URL must start with https:// (required for GPS location on Android).");
+              process.exit(1);
+            }
+            cfg.server = cfg.server || {};
+            cfg.server.url = candidate;
+            cfg.server.cleartext = false;
+            cfg.server.androidScheme = "https";
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2) + "\n");
+            console.log("Configured Capacitor server.url =", candidate);
+          '
+
+      - name: Generate Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Add Location permissions to AndroidManifest.xml
+        run: |
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.INTERNET\" />",
+              "<uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />",
+              "<uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />"
+            ];
+            for (const p of perms) {
+              if (!xml.includes(p)) {
+                xml = xml.replace("<application", `    ${p}\n\n    <application`);
+              }
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
+            console.log("Updated AndroidManifest.xml with INTERNET and LOCATION permissions.");
+          '
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YaariMap-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

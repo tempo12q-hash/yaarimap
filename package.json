@@ -1,0 +1,14 @@
+{
+  "name": "friends-chat-map",
+  "version": "1.0.0",
+  "description": "Easy-to-use group chat & live location PWA for 5-10 friends (Node.js + Socket.IO)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}

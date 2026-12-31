@@ -1,0 +1,18 @@
+{
+  "name": "YaariMap - Group Chat & Live Location",
+  "short_name": "YaariMap",
+  "description": "5-10 friends ke liye easy group chat aur live location sharing app.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

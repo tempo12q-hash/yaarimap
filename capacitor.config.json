@@ -1,0 +1,14 @@
+{
+  "appId": "com.yaarimap.app",
+  "appName": "YaariMap",
+  "webDir": "public",
+  "bundledWebRuntime": false,
+  "server": {
+    "url": "https://YOUR-LIVE-SERVER.onrender.com",
+    "cleartext": false,
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

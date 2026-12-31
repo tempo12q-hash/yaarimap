@@ -11,10 +11,15 @@ const io = new Server(server);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ROOM_SIZE = Number(process.env.MAX_ROOM_SIZE) || 20;
-const MAX_HISTORY = 200;
+const MAX_HISTORY = 2000;
+const RETENTION_DAYS = Number(process.env.CHAT_RETENTION_DAYS) || 10;
+const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 
-const UPLOAD_DIR = path.join(__dirname, "uploads");
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const DATA_FILE = path.join(DATA_DIR, "chats.json");
+const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(express.static(path.join(__dirname, "public")));
@@ -150,6 +155,112 @@ function sanitizeColor(raw, fallbackIndex = 0) {
   return AVATAR_COLORS[fallbackIndex % AVATAR_COLORS.length];
 }
 
+// Persistent 10-day chat storage (Group + Private DMs)
+let saveTimer = null;
+
+function pruneExpiredMessages(list, cutoff) {
+  return list.filter((m) => (m && typeof m.timestamp === "number" ? m.timestamp >= cutoff : true));
+}
+
+function pruneExpiredUploads(cutoff) {
+  try {
+    const files = fs.readdirSync(UPLOAD_DIR);
+    for (const file of files) {
+      const fullPath = path.join(UPLOAD_DIR, file);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && stat.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function pruneAllRooms() {
+  const cutoff = Date.now() - RETENTION_MS;
+  for (const [code, room] of rooms.entries()) {
+    room.messages = pruneExpiredMessages(room.messages, cutoff);
+    for (const [key, list] of room.dmMessages.entries()) {
+      const filtered = pruneExpiredMessages(list, cutoff);
+      if (filtered.length === 0) room.dmMessages.delete(key);
+      else room.dmMessages.set(key, filtered);
+    }
+    if (
+      room.members.size === 0 &&
+      room.messages.length === 0 &&
+      room.dmMessages.size === 0
+    ) {
+      rooms.delete(code);
+    }
+  }
+  pruneExpiredUploads(cutoff);
+}
+
+function savePersistedRoomsNow() {
+  try {
+    pruneAllRooms();
+    const payload = {};
+    for (const [code, room] of rooms.entries()) {
+      if (room.messages.length === 0 && room.dmMessages.size === 0) continue;
+      payload[code] = {
+        messages: room.messages,
+        dmMessages: Object.fromEntries(room.dmMessages.entries()),
+        joinedDeviceIds: Array.from(room.joinedDeviceIds),
+      };
+    }
+    const tmpFile = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(payload), "utf8");
+    fs.renameSync(tmpFile, DATA_FILE);
+  } catch (err) {
+    console.error("Failed to save chat history:", err.message);
+  }
+}
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    savePersistedRoomsNow();
+  }, 800);
+}
+
+function loadPersistedRooms() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return;
+    const raw = fs.readFileSync(DATA_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    const cutoff = Date.now() - RETENTION_MS;
+    let loadedCount = 0;
+
+    for (const [code, data] of Object.entries(parsed || {})) {
+      const messages = pruneExpiredMessages(
+        Array.isArray(data?.messages) ? data.messages : [],
+        cutoff
+      );
+      const dmMessages = new Map();
+      for (const [key, list] of Object.entries(data?.dmMessages || {})) {
+        const filtered = pruneExpiredMessages(Array.isArray(list) ? list : [], cutoff);
+        if (filtered.length > 0) dmMessages.set(key, filtered);
+      }
+      if (messages.length === 0 && dmMessages.size === 0) continue;
+      rooms.set(code, {
+        members: new Map(),
+        messages,
+        dmMessages,
+        joinedDeviceIds: new Set(
+          Array.isArray(data?.joinedDeviceIds) ? data.joinedDeviceIds : []
+        ),
+        activeCall: null,
+      });
+      loadedCount++;
+    }
+    console.log(`Loaded ${loadedCount} room(s) with ${RETENTION_DAYS}-day chat retention.`);
+  } catch (err) {
+    console.error("Failed to load chat history:", err.message);
+  }
+}
+
 function getOrCreateRoom(code) {
   if (!rooms.has(code)) {
     rooms.set(code, {
@@ -176,6 +287,7 @@ function pushDmMessage(room, key, msg) {
   if (list.length > MAX_HISTORY) {
     list.splice(0, list.length - MAX_HISTORY);
   }
+  scheduleSave();
 }
 
 function findMemberByDeviceId(room, targetDeviceId) {
@@ -190,6 +302,7 @@ function pushMessage(room, msg) {
   if (room.messages.length > MAX_HISTORY) {
     room.messages.splice(0, room.messages.length - MAX_HISTORY);
   }
+  scheduleSave();
 }
 
 function serializeMembers(room) {
@@ -216,7 +329,12 @@ function serializeCall(room) {
 
 function cleanupRoomIfEmpty(code) {
   const room = rooms.get(code);
-  if (room && room.members.size === 0) {
+  if (
+    room &&
+    room.members.size === 0 &&
+    room.messages.length === 0 &&
+    room.dmMessages.size === 0
+  ) {
     rooms.delete(code);
   }
 }
@@ -773,6 +891,20 @@ io.on("connection", (socket) => {
   socket.on("disconnect", () => {
     leaveCurrentRoom(false);
   });
+});
+
+loadPersistedRooms();
+setInterval(() => {
+  pruneAllRooms();
+}, 30 * 60 * 1000).unref();
+
+process.on("SIGTERM", () => {
+  savePersistedRoomsNow();
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  savePersistedRoomsNow();
+  process.exit(0);
 });
 
 server.listen(PORT, "0.0.0.0", () => {

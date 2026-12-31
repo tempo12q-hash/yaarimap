@@ -9,3 +9,5 @@ services:
     envVars:
       - key: MAX_ROOM_SIZE
         value: "20"
+      - key: CHAT_RETENTION_DAYS
+        value: "10"

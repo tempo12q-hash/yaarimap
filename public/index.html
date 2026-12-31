@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f172a" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>YaariMap — Friends Chat & Live Location</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
@@ -23,7 +23,7 @@
         <img src="/icons/icon.svg" alt="YaariMap logo" class="brand-logo" />
         <div>
           <h1>YaariMap</h1>
-          <p class="subtitle">5–10 friends ke liye group chat & live location</p>
+          <p class="subtitle">5–10 friends ke liye group chat, calls & live location</p>
         </div>
       </div>
 
@@ -55,7 +55,7 @@
       </form>
 
       <div class="privacy-note">
-        🔒 <strong>Privacy-first:</strong> Live location default <strong>OFF</strong> rehti hai. Jab chaho tabhi ON/OFF karo.
+        🔒 <strong>Auto-login & Privacy:</strong> Ek baar join karne ke baad dobara join button nahi aayega. Live location default <strong>OFF</strong> rehti hai.
       </div>
     </div>
   </section>
@@ -81,6 +81,12 @@
       </div>
 
       <div class="header-right">
+        <button type="button" id="audio-call-btn" class="icon-btn call-btn" title="Audio Call" aria-label="Start audio call">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+        </button>
+        <button type="button" id="video-call-btn" class="icon-btn call-btn" title="Video Call" aria-label="Start video call">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+        </button>
         <button type="button" id="location-toggle-btn" class="loc-toggle" aria-pressed="false">
           <span class="loc-dot"></span>
           <span id="location-toggle-label">Loc OFF</span>
@@ -91,6 +97,12 @@
       </div>
     </header>
 
+    <!-- Active Call Banner -->
+    <div id="active-call-banner" class="active-call-banner" hidden>
+      <span id="active-call-text">Call chal rahi hai</span>
+      <button type="button" id="join-active-call-btn" class="btn btn-primary btn-sm">Join</button>
+    </div>
+
     <!-- Main Tab Panels -->
     <main class="tab-content">
       <!-- CHAT TAB -->
@@ -99,6 +111,10 @@
         <div id="typing-indicator" class="typing-indicator" hidden></div>
 
         <form id="chat-form" class="chat-composer" autocomplete="off">
+          <input type="file" id="media-input" accept="image/*,video/*" hidden />
+          <button type="button" id="attach-media-btn" class="composer-icon-btn" title="Photo ya Video bhejein" aria-label="Send photo or video">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </button>
           <button type="button" id="send-pin-btn" class="composer-icon-btn" title="Send current location pin" aria-label="Send current location pin">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
           </button>
@@ -161,6 +177,37 @@
       </button>
     </nav>
   </section>
+
+  <!-- AUDIO / VIDEO CALL OVERLAY -->
+  <div id="call-overlay" class="call-overlay" hidden>
+    <div class="call-header">
+      <div>
+        <div id="call-title" class="call-title">Group Call</div>
+        <div id="call-subtitle" class="call-subtitle">Connecting...</div>
+      </div>
+    </div>
+    <div id="call-grid" class="call-grid"></div>
+    <div class="call-controls">
+      <button type="button" id="toggle-mic-btn" class="call-ctrl-btn" aria-label="Mute or unmute microphone">
+        🎤
+        <span id="mic-label">Mute</span>
+      </button>
+      <button type="button" id="toggle-cam-btn" class="call-ctrl-btn" aria-label="Turn camera on or off">
+        📷
+        <span id="cam-label">Cam OFF</span>
+      </button>
+      <button type="button" id="end-call-btn" class="call-ctrl-btn end" aria-label="End call">
+        ✖
+        <span>End</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- PHOTO LIGHTBOX -->
+  <div id="lightbox" class="lightbox" hidden>
+    <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Close image">✕</button>
+    <img id="lightbox-img" src="" alt="Preview" />
+  </div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>

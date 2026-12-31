@@ -1,4 +1,4 @@
-const CACHE_NAME = "yaarimap-v1";
+const CACHE_NAME = "yaarimap-v2";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -36,6 +36,8 @@ self.addEventListener("fetch", (event) => {
     event.request.method !== "GET" ||
     url.origin !== self.location.origin ||
     url.pathname.startsWith("/socket.io") ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/uploads/") ||
     url.pathname === "/health"
   ) {
     return;

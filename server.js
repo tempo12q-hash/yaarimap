@@ -1,5 +1,7 @@
 const path = require("path");
+const fs = require("fs");
 const http = require("http");
+const crypto = require("crypto");
 const express = require("express");
 const { Server } = require("socket.io");
 
@@ -10,14 +12,103 @@ const io = new Server(server);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ROOM_SIZE = Number(process.env.MAX_ROOM_SIZE) || 10;
 const MAX_HISTORY = 200;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
+
+const UPLOAD_DIR = path.join(__dirname, "uploads");
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(express.static(path.join(__dirname, "public")));
+app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "1d" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, rooms: rooms.size });
 });
 
-// In-memory store: roomCode -> { members: Map<socketId, Member>, messages: Message[] }
+const ALLOWED_MIME = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+  "video/3gpp": ".3gp",
+};
+
+// Lightweight zero-dependency binary upload endpoint for photos & videos
+app.post("/api/upload", (req, res) => {
+  const rawType = String(req.headers["content-type"] || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const ext = ALLOWED_MIME[rawType];
+  if (!ext) {
+    return res.status(400).json({ ok: false, error: "Sirf photo (JPG/PNG/WEBP/GIF) ya video (MP4/WEBM/MOV) allowed hai." });
+  }
+
+  const contentLength = Number(req.headers["content-length"] || 0);
+  if (contentLength > MAX_UPLOAD_BYTES) {
+    return res.status(413).json({ ok: false, error: "File 20 MB se chhoti honi chahiye." });
+  }
+
+  const filename = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}${ext}`;
+  const filePath = path.join(UPLOAD_DIR, filename);
+  const writeStream = fs.createWriteStream(filePath);
+
+  let totalBytes = 0;
+  let aborted = false;
+
+  const cleanup = () => {
+    if (aborted) return;
+    aborted = true;
+    writeStream.destroy();
+    fs.unlink(filePath, () => {});
+  };
+
+  req.on("data", (chunk) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_UPLOAD_BYTES) {
+      cleanup();
+      return res.status(413).json({ ok: false, error: "File 20 MB se chhoti honi chahiye." });
+    }
+    writeStream.write(chunk);
+  });
+
+  req.on("end", () => {
+    if (aborted) return;
+    writeStream.end(() => {
+      if (totalBytes === 0) {
+        fs.unlink(filePath, () => {});
+        return res.status(400).json({ ok: false, error: "Empty file." });
+      }
+      const mediaType = rawType.startsWith("video/") ? "video" : "image";
+      res.json({
+        ok: true,
+        url: `/uploads/${filename}`,
+        mediaType,
+        mimeType: rawType,
+        size: totalBytes,
+      });
+    });
+  });
+
+  req.on("error", () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: "Upload fail ho gaya." });
+    }
+  });
+});
+
+// In-memory store:
+// roomCode -> {
+//   members: Map<socketId, Member>,
+//   messages: Message[],
+//   joinedDeviceIds: Set<string>,
+//   activeCall: { mode: 'audio'|'video', startedBy: string, startedByName: string, participants: Map<socketId, { id, name, color, mode }> } | null
+// }
 const rooms = new Map();
 
 const AVATAR_COLORS = [
@@ -47,6 +138,12 @@ function sanitizeName(raw) {
     .slice(0, 24);
 }
 
+function sanitizeDeviceId(raw) {
+  return String(raw || "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 64);
+}
+
 function sanitizeColor(raw, fallbackIndex = 0) {
   const val = String(raw || "").trim();
   if (/^#[0-9a-fA-F]{6}$/.test(val)) return val;
@@ -58,6 +155,8 @@ function getOrCreateRoom(code) {
     rooms.set(code, {
       members: new Map(),
       messages: [],
+      joinedDeviceIds: new Set(),
+      activeCall: null,
     });
   }
   return rooms.get(code);
@@ -79,6 +178,16 @@ function serializeMembers(room) {
     location: m.location || null,
     joinedAt: m.joinedAt,
   }));
+}
+
+function serializeCall(room) {
+  if (!room || !room.activeCall) return null;
+  return {
+    mode: room.activeCall.mode,
+    startedBy: room.activeCall.startedBy,
+    startedByName: room.activeCall.startedByName,
+    participants: Array.from(room.activeCall.participants.values()),
+  };
 }
 
 function cleanupRoomIfEmpty(code) {
@@ -108,6 +217,8 @@ io.on("connection", (socket) => {
     const respond = typeof ack === "function" ? ack : () => {};
     const roomCode = sanitizeRoomCode(payload.roomCode);
     const name = sanitizeName(payload.name);
+    const deviceId = sanitizeDeviceId(payload.deviceId);
+    const isSilentRejoin = Boolean(payload.silent);
 
     if (roomCode.length < 3) {
       return respond({ ok: false, error: "Room code kam se kam 3 characters ka hona chahiye." });
@@ -116,9 +227,8 @@ io.on("connection", (socket) => {
       return respond({ ok: false, error: "Apna naam likhein." });
     }
 
-    // Leave previous room if rejoining
     if (currentRoomCode && currentRoomCode !== roomCode) {
-      leaveCurrentRoom();
+      leaveCurrentRoom(false);
     }
 
     const room = getOrCreateRoom(roomCode);
@@ -133,25 +243,35 @@ io.on("connection", (socket) => {
     const color = sanitizeColor(payload.color, room.members.size);
     const member = {
       id: socket.id,
+      deviceId: deviceId || socket.id,
       name,
       color,
       location: null,
       joinedAt: Date.now(),
     };
 
+    const alreadyJoinedBefore =
+      isSilentRejoin || (deviceId && room.joinedDeviceIds.has(deviceId));
+
     room.members.set(socket.id, member);
+    if (deviceId) {
+      room.joinedDeviceIds.add(deviceId);
+    }
     currentRoomCode = roomCode;
     socket.join(roomCode);
 
-    const joinNotice = {
-      id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      type: "system",
-      text: `${name} room mein join hue`,
-      timestamp: Date.now(),
-    };
-    pushMessage(room, joinNotice);
+    // Only emit the "joined" system message the FIRST time this user joins the room
+    if (!alreadyJoinedBefore) {
+      const joinNotice = {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        type: "system",
+        text: `${name} room mein join hue`,
+        timestamp: Date.now(),
+      };
+      pushMessage(room, joinNotice);
+      socket.to(roomCode).emit("chat:message", joinNotice);
+    }
 
-    socket.to(roomCode).emit("chat:message", joinNotice);
     io.to(roomCode).emit("room:members", {
       roomCode,
       maxSize: MAX_ROOM_SIZE,
@@ -165,6 +285,7 @@ io.on("connection", (socket) => {
       maxSize: MAX_ROOM_SIZE,
       members: serializeMembers(room),
       messages: room.messages,
+      activeCall: serializeCall(room),
       self: {
         id: member.id,
         name: member.name,
@@ -191,6 +312,39 @@ io.on("connection", (socket) => {
       senderName: member.name,
       senderColor: member.color,
       text,
+      timestamp: Date.now(),
+    };
+
+    pushMessage(room, message);
+    io.to(currentRoomCode).emit("chat:message", message);
+    respond({ ok: true, id: message.id });
+  });
+
+  socket.on("chat:send-media", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const url = String(payload.url || "");
+    const mediaType = payload.mediaType === "video" ? "video" : "image";
+    const caption = String(payload.caption || "").trim().slice(0, 300);
+
+    if (!/^\/uploads\/[a-zA-Z0-9._-]+$/.test(url)) {
+      return respond({ ok: false, error: "Invalid media URL." });
+    }
+
+    const message = {
+      id: `med-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "media",
+      mediaType,
+      url,
+      caption,
+      senderId: member.id,
+      senderName: member.name,
+      senderColor: member.color,
       timestamp: Date.now(),
     };
 
@@ -311,7 +465,95 @@ io.on("connection", (socket) => {
     io.to(currentRoomCode).emit("chat:message", notice);
   });
 
-  function leaveCurrentRoom() {
+  // WebRTC Group Audio / Video Call Signaling
+  socket.on("call:join", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const mode = payload.mode === "video" ? "video" : "audio";
+    const isNewCall = !room.activeCall;
+
+    if (isNewCall) {
+      room.activeCall = {
+        mode,
+        startedBy: member.id,
+        startedByName: member.name,
+        participants: new Map(),
+      };
+    }
+
+    const existingPeers = Array.from(room.activeCall.participants.values()).filter(
+      (p) => p.id !== socket.id
+    );
+
+    room.activeCall.participants.set(socket.id, {
+      id: member.id,
+      name: member.name,
+      color: member.color,
+      mode,
+    });
+
+    if (isNewCall) {
+      const notice = {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        type: "system",
+        text: `${member.name} ne ${mode === "video" ? "Video" : "Audio"} Call shuru ki`,
+        timestamp: Date.now(),
+      };
+      pushMessage(room, notice);
+      io.to(currentRoomCode).emit("chat:message", notice);
+    }
+
+    io.to(currentRoomCode).emit("call:state", serializeCall(room));
+    socket.to(currentRoomCode).emit("call:peer-joined", {
+      peer: {
+        id: member.id,
+        name: member.name,
+        color: member.color,
+        mode,
+      },
+    });
+
+    respond({
+      ok: true,
+      peers: existingPeers,
+      call: serializeCall(room),
+    });
+  });
+
+  socket.on("call:signal", (payload = {}) => {
+    if (!currentRoomCode || !payload.to) return;
+    const room = rooms.get(currentRoomCode);
+    if (!room || !room.members.has(socket.id) || !room.members.has(payload.to)) return;
+
+    io.to(payload.to).emit("call:signal", {
+      from: socket.id,
+      signal: payload.signal,
+    });
+  });
+
+  function leaveCall(room, code) {
+    if (!room || !room.activeCall || !room.activeCall.participants.has(socket.id)) return;
+    room.activeCall.participants.delete(socket.id);
+    socket.to(code).emit("call:peer-left", { id: socket.id });
+
+    if (room.activeCall.participants.size === 0) {
+      room.activeCall = null;
+    }
+    io.to(code).emit("call:state", serializeCall(room));
+  }
+
+  socket.on("call:leave", () => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    leaveCall(room, currentRoomCode);
+  });
+
+  function leaveCurrentRoom(isExplicitLeave = false) {
     if (!currentRoomCode) return;
     const code = currentRoomCode;
     currentRoomCode = null;
@@ -322,17 +564,23 @@ io.on("connection", (socket) => {
     const member = room.members.get(socket.id);
     if (!member) return;
 
+    leaveCall(room, code);
     room.members.delete(socket.id);
 
-    const leaveNotice = {
-      id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      type: "system",
-      text: `${member.name} room se chale gaye`,
-      timestamp: Date.now(),
-    };
-    pushMessage(room, leaveNotice);
+    if (isExplicitLeave) {
+      if (member.deviceId) {
+        room.joinedDeviceIds.delete(member.deviceId);
+      }
+      const leaveNotice = {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        type: "system",
+        text: `${member.name} room se chale gaye`,
+        timestamp: Date.now(),
+      };
+      pushMessage(room, leaveNotice);
+      io.to(code).emit("chat:message", leaveNotice);
+    }
 
-    io.to(code).emit("chat:message", leaveNotice);
     io.to(code).emit("chat:typing", { id: member.id, name: member.name, isTyping: false });
     io.to(code).emit("room:members", {
       roomCode: code,
@@ -344,11 +592,11 @@ io.on("connection", (socket) => {
   }
 
   socket.on("room:leave", () => {
-    leaveCurrentRoom();
+    leaveCurrentRoom(true);
   });
 
   socket.on("disconnect", () => {
-    leaveCurrentRoom();
+    leaveCurrentRoom(false);
   });
 });
 

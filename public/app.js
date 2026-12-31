@@ -12,8 +12,25 @@
     "#ea580c",
   ];
 
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ],
+  };
+
+  function getOrCreateDeviceId() {
+    let id = localStorage.getItem("yaarimap_device_id");
+    if (!id) {
+      id = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem("yaarimap_device_id", id);
+    }
+    return id;
+  }
+
   // State
   const state = {
+    deviceId: getOrCreateDeviceId(),
     selfId: null,
     self: null,
     roomCode: "",
@@ -30,6 +47,15 @@
     map: null,
     markers: new Map(),
     hasAutoFitted: false,
+    // Call state
+    activeCallState: null,
+    inCall: false,
+    callMode: "audio",
+    localStream: null,
+    micMuted: false,
+    camEnabled: false,
+    peers: new Map(), // peerId -> { pc, name, color, stream }
+    isUploading: false,
   };
 
   // DOM
@@ -48,13 +74,20 @@
     connectionDot: document.getElementById("connection-dot"),
     copyInviteBtn: document.getElementById("copy-invite-btn"),
     friendsInviteBtn: document.getElementById("friends-invite-btn"),
+    audioCallBtn: document.getElementById("audio-call-btn"),
+    videoCallBtn: document.getElementById("video-call-btn"),
     locationToggleBtn: document.getElementById("location-toggle-btn"),
     locationToggleLabel: document.getElementById("location-toggle-label"),
     leaveRoomBtn: document.getElementById("leave-room-btn"),
+    activeCallBanner: document.getElementById("active-call-banner"),
+    activeCallText: document.getElementById("active-call-text"),
+    joinActiveCallBtn: document.getElementById("join-active-call-btn"),
     messagesContainer: document.getElementById("messages-container"),
     typingIndicator: document.getElementById("typing-indicator"),
     chatForm: document.getElementById("chat-form"),
     chatInput: document.getElementById("chat-input"),
+    mediaInput: document.getElementById("media-input"),
+    attachMediaBtn: document.getElementById("attach-media-btn"),
     sendPinBtn: document.getElementById("send-pin-btn"),
     mapFriendsStrip: document.getElementById("map-friends-strip"),
     fitAllBtn: document.getElementById("fit-all-btn"),
@@ -67,6 +100,18 @@
       map: document.getElementById("tab-map"),
       friends: document.getElementById("tab-friends"),
     },
+    callOverlay: document.getElementById("call-overlay"),
+    callTitle: document.getElementById("call-title"),
+    callSubtitle: document.getElementById("call-subtitle"),
+    callGrid: document.getElementById("call-grid"),
+    toggleMicBtn: document.getElementById("toggle-mic-btn"),
+    micLabel: document.getElementById("mic-label"),
+    toggleCamBtn: document.getElementById("toggle-cam-btn"),
+    camLabel: document.getElementById("cam-label"),
+    endCallBtn: document.getElementById("end-call-btn"),
+    lightbox: document.getElementById("lightbox"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    lightboxClose: document.getElementById("lightbox-close"),
   };
 
   // Socket
@@ -80,7 +125,7 @@
     clearTimeout(toastTimeout);
     toastTimeout = setTimeout(() => {
       el.toast.classList.remove("show");
-    }, 2600);
+    }, 2800);
   }
 
   function escapeText(str) {
@@ -120,6 +165,22 @@
     return code;
   }
 
+  // Lightbox
+  function openLightbox(src) {
+    el.lightboxImg.src = src;
+    el.lightbox.hidden = false;
+  }
+  el.lightboxClose.addEventListener("click", () => {
+    el.lightbox.hidden = true;
+    el.lightboxImg.src = "";
+  });
+  el.lightbox.addEventListener("click", (e) => {
+    if (e.target === el.lightbox) {
+      el.lightbox.hidden = true;
+      el.lightboxImg.src = "";
+    }
+  });
+
   // Color picker setup
   function initColorPicker() {
     el.colorPicker.innerHTML = "";
@@ -140,11 +201,12 @@
     });
   }
 
-  // Load saved preferences & URL ?room=
+  // Load saved preferences & auto-join if already joined once
   function initJoinForm() {
     const savedName = localStorage.getItem("yaarimap_name") || "";
     const savedRoom = localStorage.getItem("yaarimap_room") || "";
     const savedColor = localStorage.getItem("yaarimap_color");
+    const hasJoined = localStorage.getItem("yaarimap_joined") === "1";
     const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
 
     if (savedColor && AVATAR_COLORS.includes(savedColor)) {
@@ -171,8 +233,24 @@
 
     el.joinForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      joinRoom(el.nameInput.value.trim(), el.roomInput.value.trim());
+      joinRoom(el.nameInput.value.trim(), el.roomInput.value.trim(), false);
     });
+
+    // Skip Join screen completely if user already joined before
+    if (hasJoined && savedName && savedRoom && (!urlRoom || urlRoom.toUpperCase() === savedRoom.toUpperCase())) {
+      el.joinScreen.hidden = true;
+      el.appScreen.hidden = false;
+      el.headerRoomCode.textContent = savedRoom.toUpperCase();
+      state.roomCode = savedRoom.toUpperCase();
+      state.self = {
+        id: null,
+        name: savedName,
+        color: state.selectedColor,
+      };
+      if (socket.connected) {
+        joinRoom(savedName, savedRoom, true);
+      }
+    }
   }
 
   function showJoinError(msg) {
@@ -185,22 +263,31 @@
     el.joinError.textContent = "";
   }
 
-  function joinRoom(name, roomCode) {
+  function joinRoom(name, roomCode, silent = false) {
     clearJoinError();
     if (!name) return showJoinError("Apna naam likhein.");
     if (roomCode.length < 3) return showJoinError("Room code kam se kam 3 characters ka hona chahiye.");
 
     socket.emit(
       "room:join",
-      { name, roomCode, color: state.selectedColor },
+      {
+        name,
+        roomCode,
+        color: state.selectedColor,
+        deviceId: state.deviceId,
+        silent,
+      },
       (res) => {
         if (!res || !res.ok) {
+          el.appScreen.hidden = true;
+          el.joinScreen.hidden = false;
           return showJoinError(res?.error || "Room join nahi ho paaya.");
         }
 
         localStorage.setItem("yaarimap_name", res.self.name);
         localStorage.setItem("yaarimap_room", res.roomCode);
         localStorage.setItem("yaarimap_color", res.self.color);
+        localStorage.setItem("yaarimap_joined", "1");
 
         state.selfId = res.selfId;
         state.self = res.self;
@@ -209,7 +296,6 @@
         state.members = res.members;
         state.hasAutoFitted = false;
 
-        // Update URL quietly so user can easily share
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.set("room", res.roomCode);
         window.history.replaceState({}, "", nextUrl.toString());
@@ -223,19 +309,26 @@
         scrollChatToBottom(true);
 
         renderMembers();
-        switchTab("chat");
-        showToast(`Room ${res.roomCode} join ho gaya!`);
+        updateActiveCallBanner(res.activeCall || null);
+
+        if (!silent) {
+          switchTab("chat");
+          showToast(`Room ${res.roomCode} join ho gaya!`);
+        }
       }
     );
   }
 
   function leaveRoom() {
+    if (state.inCall) endCall();
     stopLocationSharing(false);
     socket.emit("room:leave");
+    localStorage.removeItem("yaarimap_joined");
     state.roomCode = "";
     state.members = [];
     state.typingUsers.clear();
     updateTypingUI();
+    updateActiveCallBanner(null);
     clearAllMarkers();
 
     el.appScreen.hidden = true;
@@ -287,7 +380,7 @@
     if (!isSelf) {
       const sender = document.createElement("div");
       sender.className = "msg-sender";
-      sender.style.color = msg.senderColor || "#38bdf8";
+      sender.style.color = msg.senderColor || "#0284c7";
       sender.textContent = escapeText(msg.senderName);
       row.appendChild(sender);
     }
@@ -295,7 +388,33 @@
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
 
-    if (msg.type === "location") {
+    if (msg.type === "media") {
+      const wrap = document.createElement("div");
+      wrap.className = "media-wrap";
+      if (msg.mediaType === "video") {
+        const video = document.createElement("video");
+        video.className = "chat-video";
+        video.src = msg.url;
+        video.controls = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        wrap.appendChild(video);
+      } else {
+        const img = document.createElement("img");
+        img.className = "chat-photo";
+        img.src = msg.url;
+        img.alt = msg.caption || "Shared photo";
+        img.loading = "lazy";
+        img.addEventListener("click", () => openLightbox(msg.url));
+        wrap.appendChild(img);
+      }
+      if (msg.caption) {
+        const cap = document.createElement("div");
+        cap.textContent = escapeText(msg.caption);
+        wrap.appendChild(cap);
+      }
+      bubble.appendChild(wrap);
+    } else if (msg.type === "location") {
       const card = document.createElement("div");
       card.className = "location-card";
 
@@ -305,7 +424,7 @@
 
       const coords = document.createElement("div");
       coords.style.fontSize = "0.78rem";
-      coords.style.color = "#cbd5e1";
+      coords.style.color = "#475569";
       coords.textContent = `${Number(msg.lat).toFixed(5)}, ${Number(msg.lng).toFixed(5)}${
         msg.accuracy ? ` (±${msg.accuracy}m)` : ""
       }`;
@@ -338,7 +457,7 @@
 
   function scrollChatToBottom(force) {
     const c = el.messagesContainer;
-    const nearBottom = c.scrollHeight - c.scrollTop - c.clientHeight < 120;
+    const nearBottom = c.scrollHeight - c.scrollTop - c.clientHeight < 140;
     if (force || nearBottom) {
       c.scrollTop = c.scrollHeight;
     }
@@ -358,12 +477,51 @@
         : `${names.slice(0, 2).join(", ")} likh rahe hain...`;
   }
 
+  // Photo / Video Upload
+  async function handleMediaSelect(file) {
+    if (!file || state.isUploading) return;
+    if (!file.type.startsWith("image/") && !file.type.startsWith("video/")) {
+      return showToast("Sirf photo ya video select karein.");
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      return showToast("File 20 MB se chhoti honi chahiye.");
+    }
+
+    state.isUploading = true;
+    showToast(file.type.startsWith("video/") ? "Video bhej rahe hain..." : "Photo bhej rahe hain...");
+
+    try {
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        return showToast(data.error || "Upload fail ho gaya.");
+      }
+
+      socket.emit("chat:send-media", {
+        url: data.url,
+        mediaType: data.mediaType,
+        caption: el.chatInput.value.trim(),
+      });
+      el.chatInput.value = "";
+    } catch {
+      showToast("Network error: upload nahi hua.");
+    } finally {
+      state.isUploading = false;
+      el.mediaInput.value = "";
+    }
+  }
+
   // Members & Map UI
   function renderMembers() {
     const count = state.members.length;
     el.onlineCount.textContent = `${count}/${state.maxSize} online`;
 
-    // Friends list tab
     el.friendsList.innerHTML = "";
     state.members.forEach((m) => {
       const card = document.createElement("div");
@@ -401,16 +559,13 @@
         viewBtn.type = "button";
         viewBtn.className = "btn btn-secondary btn-sm";
         viewBtn.textContent = "Map";
-        viewBtn.addEventListener("click", () => {
-          focusMember(m);
-        });
+        viewBtn.addEventListener("click", () => focusMember(m));
         card.appendChild(viewBtn);
       }
 
       el.friendsList.appendChild(card);
     });
 
-    // Map strip chips
     el.mapFriendsStrip.innerHTML = "";
     state.members.forEach((m) => {
       const chip = document.createElement("button");
@@ -419,7 +574,7 @@
 
       const dot = document.createElement("span");
       dot.className = "chip-dot";
-      dot.style.background = m.sharingLocation ? m.color : "#64748b";
+      dot.style.background = m.sharingLocation ? m.color : "#94a3b8";
 
       const label = document.createElement("span");
       label.textContent = m.id === state.selfId ? "Aap" : m.name;
@@ -444,9 +599,7 @@
 
   function ensureMap() {
     if (state.map) return;
-    state.map = L.map("map", {
-      zoomControl: true,
-    }).setView([20.5937, 78.9629], 5); // Default view: India
+    state.map = L.map("map", { zoomControl: true }).setView([20.5937, 78.9629], 5);
 
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 19,
@@ -511,16 +664,13 @@
         marker.setLatLng(latlng);
         marker.setPopupContent(popupEl);
       } else {
-        const marker = L.marker(latlng, {
-          icon: createAvatarIcon(m),
-        })
+        const marker = L.marker(latlng, { icon: createAvatarIcon(m) })
           .bindPopup(popupEl)
           .addTo(state.map);
         state.markers.set(m.id, marker);
       }
     });
 
-    // Remove markers for friends who stopped sharing or left
     Array.from(state.markers.entries()).forEach(([id, marker]) => {
       if (!activeIds.has(id)) {
         state.map.removeLayer(marker);
@@ -540,9 +690,7 @@
   function fitAllLocations() {
     if (!state.map) return;
     const markers = Array.from(state.markers.values());
-    if (markers.length === 0) {
-      return;
-    }
+    if (markers.length === 0) return;
     state.hasAutoFitted = true;
     if (markers.length === 1) {
       state.map.setView(markers[0].getLatLng(), 15, { animate: true });
@@ -570,9 +718,7 @@
     setTimeout(() => {
       ensureMap();
       state.map.invalidateSize();
-      if (tempPinMarker) {
-        state.map.removeLayer(tempPinMarker);
-      }
+      if (tempPinMarker) state.map.removeLayer(tempPinMarker);
       tempPinMarker = L.marker([lat, lng]).addTo(state.map);
       const popup = document.createElement("div");
       popup.textContent = label;
@@ -590,8 +736,7 @@
 
   function startLocationSharing() {
     if (!navigator.geolocation) {
-      showToast("Is browser mein GPS/Location support nahi hai.");
-      return;
+      return showToast("Is browser mein GPS/Location support nahi hai.");
     }
 
     state.sharingLocation = true;
@@ -615,11 +760,7 @@
         showToast(msg);
         stopLocationSharing(true);
       },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 5000,
-        timeout: 15000,
-      }
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
   }
 
@@ -644,7 +785,6 @@
       });
       return;
     }
-
     if (!navigator.geolocation) {
       return showToast("Is browser mein Location support nahi hai.");
     }
@@ -662,11 +802,251 @@
           if (!res?.ok) showToast(res?.error || "Pin share nahi ho paaya.");
         });
       },
-      () => {
-        showToast("Location access allow karein (ya HTTPS use karein).");
-      },
+      () => showToast("Location access allow karein."),
       { enableHighAccuracy: true, timeout: 12000 }
     );
+  }
+
+  // ===== WEBRTC GROUP AUDIO / VIDEO CALL =====
+  function updateActiveCallBanner(callState) {
+    state.activeCallState = callState;
+    if (!callState || state.inCall) {
+      el.activeCallBanner.hidden = true;
+      return;
+    }
+    const count = callState.participants?.length || 0;
+    const typeLabel = callState.mode === "video" ? "Video Call" : "Audio Call";
+    el.activeCallText.textContent = `${callState.startedByName} ki ${typeLabel} (${count} joined)`;
+    el.activeCallBanner.hidden = false;
+  }
+
+  function renderCallGrid() {
+    el.callGrid.innerHTML = "";
+
+    // Self tile
+    el.callGrid.appendChild(
+      createCallTile("self", `${state.self?.name || "Aap"} (Aap)`, state.self?.color || "#16a34a", state.localStream, state.camEnabled, true)
+    );
+
+    // Remote peers
+    state.peers.forEach((peer, id) => {
+      const hasVideo = peer.stream && peer.stream.getVideoTracks().some((t) => t.enabled);
+      el.callGrid.appendChild(
+        createCallTile(id, peer.name, peer.color, peer.stream, hasVideo, false)
+      );
+    });
+
+    const total = 1 + state.peers.size;
+    el.callSubtitle.textContent = `${total} participant${total === 1 ? "" : "s"}`;
+  }
+
+  function createCallTile(id, name, color, stream, showVideo, isLocal) {
+    const tile = document.createElement("div");
+    tile.className = "call-tile";
+    tile.dataset.peerId = id;
+
+    if (stream && showVideo) {
+      const video = document.createElement("video");
+      video.srcObject = stream;
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = isLocal;
+      tile.appendChild(video);
+    } else {
+      const avatar = document.createElement("div");
+      avatar.className = "call-tile-avatar";
+      avatar.style.background = color || "#2563eb";
+      avatar.textContent = getInitials(name);
+      tile.appendChild(avatar);
+
+      if (stream && !isLocal) {
+        const audio = document.createElement("audio");
+        audio.srcObject = stream;
+        audio.autoplay = true;
+        tile.appendChild(audio);
+      }
+    }
+
+    const label = document.createElement("div");
+    label.className = "call-tile-name";
+    label.textContent = escapeText(name);
+    tile.appendChild(label);
+    return tile;
+  }
+
+  function updateCallControlLabels() {
+    el.micLabel.textContent = state.micMuted ? "Unmute" : "Mute";
+    el.toggleMicBtn.classList.toggle("off", state.micMuted);
+    el.camLabel.textContent = state.camEnabled ? "Cam ON" : "Cam OFF";
+    el.toggleCamBtn.classList.toggle("off", !state.camEnabled);
+  }
+
+  function createPeerConnection(peerInfo) {
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+
+    if (state.localStream) {
+      state.localStream.getTracks().forEach((track) => {
+        pc.addTrack(track, state.localStream);
+      });
+    }
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) {
+        socket.emit("call:signal", {
+          to: peerInfo.id,
+          signal: { type: "candidate", candidate: e.candidate },
+        });
+      }
+    };
+
+    pc.ontrack = (e) => {
+      const peerEntry = state.peers.get(peerInfo.id);
+      if (peerEntry) {
+        peerEntry.stream = e.streams[0];
+        renderCallGrid();
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        removePeer(peerInfo.id);
+      }
+    };
+
+    state.peers.set(peerInfo.id, {
+      pc,
+      name: peerInfo.name || "Friend",
+      color: peerInfo.color || "#2563eb",
+      stream: null,
+    });
+
+    return pc;
+  }
+
+  function removePeer(peerId) {
+    const entry = state.peers.get(peerId);
+    if (!entry) return;
+    try {
+      entry.pc.close();
+    } catch {}
+    state.peers.delete(peerId);
+    renderCallGrid();
+  }
+
+  async function startOrJoinCall(mode) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return showToast("Is device/browser par calling supported nahi hai.");
+    }
+    if (state.inCall) return;
+
+    const wantVideo = mode === "video";
+    try {
+      state.localStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: wantVideo ? { facingMode: "user" } : false,
+      });
+    } catch {
+      return showToast("Mic/Camera permission allow karein.");
+    }
+
+    state.inCall = true;
+    state.callMode = mode;
+    state.micMuted = false;
+    state.camEnabled = wantVideo;
+    el.callTitle.textContent = wantVideo ? "Group Video Call" : "Group Audio Call";
+    el.callOverlay.hidden = false;
+    el.activeCallBanner.hidden = true;
+    updateCallControlLabels();
+    renderCallGrid();
+
+    socket.emit("call:join", { mode }, async (res) => {
+      if (!res || !res.ok) {
+        showToast(res?.error || "Call join nahi ho paayi.");
+        endCall();
+        return;
+      }
+
+      for (const peer of res.peers || []) {
+        const pc = createPeerConnection(peer);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit("call:signal", {
+          to: peer.id,
+          signal: { type: "offer", sdp: pc.localDescription },
+        });
+      }
+      renderCallGrid();
+    });
+  }
+
+  function endCall() {
+    if (state.inCall) {
+      socket.emit("call:leave");
+    }
+    state.peers.forEach((entry) => {
+      try {
+        entry.pc.close();
+      } catch {}
+    });
+    state.peers.clear();
+
+    if (state.localStream) {
+      state.localStream.getTracks().forEach((t) => t.stop());
+      state.localStream = null;
+    }
+
+    state.inCall = false;
+    state.camEnabled = false;
+    state.micMuted = false;
+    el.callOverlay.hidden = true;
+    updateActiveCallBanner(state.activeCallState);
+  }
+
+  async function toggleMic() {
+    if (!state.localStream) return;
+    state.micMuted = !state.micMuted;
+    state.localStream.getAudioTracks().forEach((t) => {
+      t.enabled = !state.micMuted;
+    });
+    updateCallControlLabels();
+  }
+
+  async function toggleCam() {
+    if (!state.localStream) return;
+    const videoTracks = state.localStream.getVideoTracks();
+    if (videoTracks.length > 0) {
+      state.camEnabled = !state.camEnabled;
+      videoTracks.forEach((t) => {
+        t.enabled = state.camEnabled;
+      });
+      updateCallControlLabels();
+      renderCallGrid();
+      return;
+    }
+
+    // Upgrade audio call to video by grabbing camera track
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user" },
+      });
+      const vTrack = camStream.getVideoTracks()[0];
+      state.localStream.addTrack(vTrack);
+      state.camEnabled = true;
+
+      for (const [peerId, entry] of state.peers.entries()) {
+        entry.pc.addTrack(vTrack, state.localStream);
+        const offer = await entry.pc.createOffer();
+        await entry.pc.setLocalDescription(offer);
+        socket.emit("call:signal", {
+          to: peerId,
+          signal: { type: "offer", sdp: entry.pc.localDescription },
+        });
+      }
+      updateCallControlLabels();
+      renderCallGrid();
+    } catch {
+      showToast("Camera permission nahi mili.");
+    }
   }
 
   // Copy Invite Link
@@ -680,9 +1060,7 @@
         await navigator.share({ title: "YaariMap Invite", text: shareText });
         return;
       }
-    } catch {
-      // User cancelled or share unsupported, fallback to copy
-    }
+    } catch {}
 
     try {
       await navigator.clipboard.writeText(url);
@@ -698,11 +1076,24 @@
   });
 
   el.locationToggleBtn.addEventListener("click", () => {
-    if (state.sharingLocation) {
-      stopLocationSharing(true);
-    } else {
-      startLocationSharing();
-    }
+    if (state.sharingLocation) stopLocationSharing(true);
+    else startLocationSharing();
+  });
+
+  el.audioCallBtn.addEventListener("click", () => startOrJoinCall("audio"));
+  el.videoCallBtn.addEventListener("click", () => startOrJoinCall("video"));
+  el.joinActiveCallBtn.addEventListener("click", () => {
+    const mode = state.activeCallState?.mode || "audio";
+    startOrJoinCall(mode);
+  });
+  el.toggleMicBtn.addEventListener("click", toggleMic);
+  el.toggleCamBtn.addEventListener("click", toggleCam);
+  el.endCallBtn.addEventListener("click", endCall);
+
+  el.attachMediaBtn.addEventListener("click", () => el.mediaInput.click());
+  el.mediaInput.addEventListener("change", () => {
+    const file = el.mediaInput.files?.[0];
+    if (file) handleMediaSelect(file);
   });
 
   el.leaveRoomBtn.addEventListener("click", leaveRoom);
@@ -711,9 +1102,7 @@
   el.sendPinBtn.addEventListener("click", sendOneTapLocationPin);
 
   el.fitAllBtn.addEventListener("click", () => {
-    if (state.markers.size === 0) {
-      return showToast("Abhi kisi ki live location ON nahi hai.");
-    }
+    if (state.markers.size === 0) return showToast("Abhi kisi ki live location ON nahi hai.");
     fitAllLocations();
   });
 
@@ -723,9 +1112,7 @@
     if (!text) return;
 
     socket.emit("chat:send", { text }, (res) => {
-      if (!res?.ok) {
-        showToast(res?.error || "Message send nahi hua.");
-      }
+      if (!res?.ok) showToast(res?.error || "Message send nahi hua.");
     });
     el.chatInput.value = "";
     socket.emit("chat:typing", false);
@@ -742,26 +1129,12 @@
   // Socket Events
   socket.on("connect", () => {
     el.connectionDot.classList.add("online");
-    // Auto-rejoin if disconnected while in a room
-    if (state.roomCode && state.self) {
-      socket.emit(
-        "room:join",
-        {
-          name: state.self.name,
-          roomCode: state.roomCode,
-          color: state.self.color,
-        },
-        (res) => {
-          if (res?.ok) {
-            state.selfId = res.selfId;
-            state.members = res.members;
-            renderMembers();
-            if (state.sharingLocation && state.lastCoords) {
-              socket.emit("location:update", state.lastCoords);
-            }
-          }
-        }
-      );
+    const hasJoined = localStorage.getItem("yaarimap_joined") === "1";
+    const savedName = localStorage.getItem("yaarimap_name") || state.self?.name || "";
+    const savedRoom = localStorage.getItem("yaarimap_room") || state.roomCode || "";
+
+    if (hasJoined && savedName && savedRoom) {
+      joinRoom(savedName, savedRoom, true);
     }
   });
 
@@ -776,11 +1149,8 @@
 
   socket.on("chat:typing", ({ id, name, isTyping }) => {
     if (id === state.selfId) return;
-    if (isTyping) {
-      state.typingUsers.set(id, name);
-    } else {
-      state.typingUsers.delete(id);
-    }
+    if (isTyping) state.typingUsers.set(id, name);
+    else state.typingUsers.delete(id);
     updateTypingUI();
   });
 
@@ -789,6 +1159,49 @@
     state.members = payload.members;
     state.maxSize = payload.maxSize || state.maxSize;
     renderMembers();
+  });
+
+  socket.on("call:state", (callState) => {
+    updateActiveCallBanner(callState || null);
+  });
+
+  socket.on("call:peer-joined", ({ peer }) => {
+    if (!state.inCall || !peer || peer.id === state.selfId) return;
+    if (!state.peers.has(peer.id)) {
+      createPeerConnection(peer);
+      renderCallGrid();
+    }
+  });
+
+  socket.on("call:peer-left", ({ id }) => {
+    removePeer(id);
+  });
+
+  socket.on("call:signal", async ({ from, signal }) => {
+    if (!state.inCall || !from || !signal) return;
+    let entry = state.peers.get(from);
+    if (!entry) {
+      const m = state.members.find((x) => x.id === from) || { id: from, name: "Friend", color: "#2563eb" };
+      createPeerConnection(m);
+      entry = state.peers.get(from);
+    }
+    const pc = entry.pc;
+
+    try {
+      if (signal.type === "offer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit("call:signal", {
+          to: from,
+          signal: { type: "answer", sdp: pc.localDescription },
+        });
+      } else if (signal.type === "answer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      } else if (signal.type === "candidate" && signal.candidate) {
+        await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+      }
+    } catch {}
   });
 
   // PWA Service Worker & Install Prompt
@@ -812,7 +1225,6 @@
     el.installPwaBtn.hidden = true;
   });
 
-  // Periodically refresh "ago" labels
   setInterval(() => {
     if (state.roomCode && state.members.some((m) => m.sharingLocation)) {
       renderMembers();

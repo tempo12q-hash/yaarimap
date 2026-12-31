@@ -311,6 +311,9 @@
         renderMembers();
         updateActiveCallBanner(res.activeCall || null);
 
+        // Silently resume live location if user previously granted it and kept it ON
+        maybeAutoResumeLocation();
+
         if (!silent) {
           switchTab("chat");
           showToast(`Room ${res.roomCode} join ho gaya!`);
@@ -734,17 +737,43 @@
     el.locationToggleLabel.textContent = state.sharingLocation ? "Loc ON" : "Loc OFF";
   }
 
-  function startLocationSharing() {
-    if (!navigator.geolocation) {
-      return showToast("Is browser mein GPS/Location support nahi hai.");
+  async function maybeAutoResumeLocation() {
+    if (state.sharingLocation || !navigator.geolocation) return;
+    if (localStorage.getItem("yaarimap_loc_on") !== "1") return;
+
+    let granted = localStorage.getItem("yaarimap_loc_granted") === "1";
+    if (navigator.permissions?.query) {
+      try {
+        const perm = await navigator.permissions.query({ name: "geolocation" });
+        if (perm.state === "granted") {
+          granted = true;
+          localStorage.setItem("yaarimap_loc_granted", "1");
+        } else if (perm.state === "denied") {
+          return;
+        }
+      } catch {}
     }
 
+    if (granted) {
+      startLocationSharing(true);
+    }
+  }
+
+  function startLocationSharing(silent = false) {
+    if (!navigator.geolocation) {
+      if (!silent) showToast("Is browser mein GPS/Location support nahi hai.");
+      return;
+    }
+    if (state.watchId !== null) return;
+
     state.sharingLocation = true;
+    localStorage.setItem("yaarimap_loc_on", "1");
     updateLocationToggleUI();
-    showToast("Live location ON ho rahi hai...");
+    if (!silent) showToast("Live location ON ho rahi hai...");
 
     state.watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        localStorage.setItem("yaarimap_loc_granted", "1");
         const coords = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
@@ -754,27 +783,36 @@
         socket.emit("location:update", coords);
       },
       (err) => {
-        let msg = "Location permission denied ya GPS off hai.";
-        if (err.code === 2) msg = "Location signal nahi mil raha.";
-        if (err.code === 3) msg = "Location fetch timeout ho gaya.";
-        showToast(msg);
-        stopLocationSharing(true);
+        if (err.code === 1) {
+          localStorage.removeItem("yaarimap_loc_granted");
+          localStorage.setItem("yaarimap_loc_on", "0");
+        }
+        if (!silent) {
+          let msg = "Location permission denied ya GPS off hai.";
+          if (err.code === 2) msg = "Location signal nahi mil raha.";
+          if (err.code === 3) msg = "Location fetch timeout ho gaya.";
+          showToast(msg);
+        }
+        stopLocationSharing(true, err.code === 1);
       },
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
   }
 
-  function stopLocationSharing(emitStop = true) {
+  function stopLocationSharing(emitStop = true, userTurnedOff = true) {
     if (state.watchId !== null) {
       navigator.geolocation.clearWatch(state.watchId);
       state.watchId = null;
     }
     const wasSharing = state.sharingLocation;
     state.sharingLocation = false;
+    if (userTurnedOff) {
+      localStorage.setItem("yaarimap_loc_on", "0");
+    }
     updateLocationToggleUI();
     if (emitStop && wasSharing) {
       socket.emit("location:stop");
-      showToast("Live location OFF kar di gayi.");
+      if (userTurnedOff) showToast("Live location OFF kar di gayi.");
     }
   }
 

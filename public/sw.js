@@ -1,11 +1,11 @@
-const CACHE_NAME = "yaarimap-v2";
+const CACHE_NAME = "yaarimap-v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
   "/manifest.json",
-  "/icons/icon.svg"
+  "/icons/logo.jpg"
 ];
 
 self.addEventListener("install", (event) => {

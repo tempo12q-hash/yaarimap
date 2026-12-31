@@ -107,6 +107,64 @@ jobs:
             console.log("Updated AndroidManifest.xml with INTERNET and LOCATION permissions.");
           '
 
+      - name: Generate Android Launcher Icons from logo.jpg
+        run: |
+          python3 -m pip install -q pillow
+          python3 - <<'EOF'
+          import os
+          from PIL import Image, ImageDraw, ImageOps
+
+          src_path = "public/icons/logo.jpg"
+          img = Image.open(src_path).convert("RGBA")
+
+          # Center-crop to square so logo fills icon cleanly
+          size = min(img.size)
+          left = (img.width - size) // 2
+          top = (img.height - size) // 2
+          square = img.crop((left, top, left + size, top + size))
+
+          res_dir = "android/app/src/main/res"
+          densities = {
+              "mipmap-mdpi": (48, 108),
+              "mipmap-hdpi": (72, 162),
+              "mipmap-xhdpi": (96, 216),
+              "mipmap-xxhdpi": (144, 324),
+              "mipmap-xxxhdpi": (192, 432),
+          }
+
+          for folder, (legacy_px, fg_px) in densities.items():
+              out_dir = os.path.join(res_dir, folder)
+              os.makedirs(out_dir, exist_ok=True)
+
+              # Legacy square launcher icon
+              legacy = square.resize((legacy_px, legacy_px), Image.Resampling.LANCZOS)
+              legacy.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+
+              # Round launcher icon
+              mask = Image.new("L", (legacy_px, legacy_px), 0)
+              draw = ImageDraw.Draw(mask)
+              draw.ellipse((0, 0, legacy_px - 1, legacy_px - 1), fill=255)
+              round_icon = Image.new("RGBA", (legacy_px, legacy_px), (0, 0, 0, 0))
+              round_icon.paste(legacy, (0, 0), mask)
+              round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+
+              # Adaptive icon foreground (fills safe zone cleanly)
+              fg_canvas = Image.new("RGBA", (fg_px, fg_px), (255, 255, 255, 255))
+              inner_px = int(fg_px * 0.78)
+              inner = square.resize((inner_px, inner_px), Image.Resampling.LANCZOS)
+              offset = (fg_px - inner_px) // 2
+              fg_canvas.paste(inner, (offset, offset), inner)
+              fg_canvas.save(os.path.join(out_dir, "ic_launcher_foreground.png"), "PNG")
+
+          # Update adaptive icon background color to white
+          bg_xml = os.path.join(res_dir, "values", "ic_launcher_background.xml")
+          if os.path.exists(bg_xml):
+              with open(bg_xml, "w", encoding="utf-8") as f:
+                  f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n')
+
+          print("Generated Android launcher icons from", src_path)
+          EOF
+
       - name: Build Debug APK
         working-directory: android
         run: |

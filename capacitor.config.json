@@ -4,7 +4,7 @@
   "webDir": "public",
   "bundledWebRuntime": false,
   "server": {
-    "url": "https://YOUR-LIVE-SERVER.onrender.com",
+    "url": "https://yaarimap.onrender.com",
     "cleartext": false,
     "androidScheme": "https"
   },

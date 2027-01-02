@@ -663,13 +663,18 @@ io.on("connection", (socket) => {
     const me = requireUser(respond);
     if (!me) return;
 
-    const inputList = Array.isArray(payload.contacts) ? payload.contacts.slice(0, 300) : [];
+    const inputList = Array.isArray(payload.contacts) ? payload.contacts.slice(0, 2000) : [];
     const autoConnect = payload.autoConnect !== false;
+    const seenPhones = new Set();
     let newlyConnected = false;
+    const results = [];
 
-    const results = inputList.map((c) => {
+    for (const c of inputList) {
       const normalized = sanitizePhone(c?.phone);
-      const matched = normalized && normalized !== me.phone ? users.get(normalized) : null;
+      if (!normalized || normalized === me.phone || seenPhones.has(normalized)) continue;
+      seenPhones.add(normalized);
+
+      const matched = users.get(normalized) || null;
       if (matched && autoConnect) {
         if (!me.contacts.includes(matched.phone)) {
           me.contacts.push(matched.phone);
@@ -679,13 +684,18 @@ io.on("connection", (socket) => {
           matched.contacts.push(me.phone);
         }
       }
-      return {
+      results.push({
         name: sanitizeName(c?.name) || matched?.name || normalized || "Contact",
         rawPhone: String(c?.phone || "").trim().slice(0, 24),
         phone: normalized,
         registered: Boolean(matched),
         member: matched ? serializeUserPublic(matched.phone) : null,
-      };
+      });
+    }
+
+    results.sort((a, b) => {
+      if (a.registered !== b.registered) return a.registered ? -1 : 1;
+      return String(a.name).localeCompare(String(b.name));
     });
 
     if (newlyConnected) {

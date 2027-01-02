@@ -85,7 +85,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Add Location permissions to AndroidManifest.xml
+      - name: Add Android permissions (Location, Calls, Media, Contacts)
         run: |
           node -e '
             const fs = require("fs");
@@ -99,7 +99,8 @@ jobs:
               "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />",
               "<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\" />",
               "<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />",
-              "<uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />"
+              "<uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />",
+              "<uses-permission android:name=\"android.permission.READ_CONTACTS\" />"
             ];
             for (const p of perms) {
               if (!xml.includes(p)) {
@@ -107,7 +108,134 @@ jobs:
               }
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
-            console.log("Updated AndroidManifest.xml with INTERNET and LOCATION permissions.");
+            console.log("Updated AndroidManifest.xml with all permissions including READ_CONTACTS.");
+          '
+
+      - name: Add native ContactsReader Capacitor plugin
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const pkgDir = "android/app/src/main/java/com/yaarimap/app";
+            fs.mkdirSync(pkgDir, { recursive: true });
+
+            const pluginJava = `package com.yaarimap.app;
+
+          import android.Manifest;
+          import android.content.ContentResolver;
+          import android.database.Cursor;
+          import android.provider.ContactsContract;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.PermissionState;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.getcapacitor.annotation.Permission;
+          import com.getcapacitor.annotation.PermissionCallback;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          @CapacitorPlugin(
+              name = "ContactsReader",
+              permissions = {
+                  @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS })
+              }
+          )
+          public class ContactsReaderPlugin extends Plugin {
+
+              @PluginMethod
+              public void hasPermission(PluginCall call) {
+                  JSObject ret = new JSObject();
+                  ret.put("granted", getPermissionState("contacts") == PermissionState.GRANTED);
+                  call.resolve(ret);
+              }
+
+              @PluginMethod
+              public void getContacts(PluginCall call) {
+                  if (getPermissionState("contacts") != PermissionState.GRANTED) {
+                      requestPermissionForAlias("contacts", call, "contactsPermsCallback");
+                      return;
+                  }
+                  readAndResolve(call);
+              }
+
+              @PermissionCallback
+              private void contactsPermsCallback(PluginCall call) {
+                  if (getPermissionState("contacts") == PermissionState.GRANTED) {
+                      readAndResolve(call);
+                  } else {
+                      call.reject("PERMISSION_DENIED");
+                  }
+              }
+
+              private void readAndResolve(PluginCall call) {
+                  JSArray list = new JSArray();
+                  Set<String> seen = new HashSet<>();
+                  ContentResolver resolver = getContext().getContentResolver();
+                  String[] projection = new String[] {
+                      ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                      ContactsContract.CommonDataKinds.Phone.NUMBER
+                  };
+                  Cursor cursor = null;
+                  try {
+                      cursor = resolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          projection,
+                          null,
+                          null,
+                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
+                      );
+                      if (cursor != null) {
+                          int nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                          int numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                          while (cursor.moveToNext() && list.length() < 1500) {
+                              String name = nameIdx >= 0 ? cursor.getString(nameIdx) : "";
+                              String rawNum = numIdx >= 0 ? cursor.getString(numIdx) : "";
+                              if (rawNum == null) continue;
+                              String digits = rawNum.replaceAll("\\\\D", "");
+                              if (digits.length() < 10) continue;
+                              String phone10 = digits.substring(digits.length() - 10);
+                              if (seen.contains(phone10)) continue;
+                              seen.add(phone10);
+
+                              JSObject item = new JSObject();
+                              item.put("name", name != null && !name.trim().isEmpty() ? name.trim() : phone10);
+                              item.put("phone", phone10);
+                              list.put(item);
+                          }
+                      }
+                  } catch (Exception e) {
+                      call.reject("READ_ERROR: " + e.getMessage());
+                      return;
+                  } finally {
+                      if (cursor != null) cursor.close();
+                  }
+
+                  JSObject result = new JSObject();
+                  result.put("contacts", list);
+                  call.resolve(result);
+              }
+          }
+          `;
+            fs.writeFileSync(path.join(pkgDir, "ContactsReaderPlugin.java"), pluginJava, "utf8");
+
+            const mainActivityJava = `package com.yaarimap.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(ContactsReaderPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          `;
+            fs.writeFileSync(path.join(pkgDir, "MainActivity.java"), mainActivityJava, "utf8");
+            console.log("Installed ContactsReaderPlugin.java and registered it in MainActivity.java");
           '
 
       - name: Generate Android Launcher Icons from logo.jpg

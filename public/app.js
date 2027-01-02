@@ -515,6 +515,7 @@
 
         reportBattery();
         maybeAutoResumeLocation();
+        maybeAutoSyncNativeContacts();
 
         if (!silent) {
           switchTab("chats");
@@ -1280,7 +1281,21 @@
     }
 
     const inviteMsg = buildInviteMessage();
-    results.forEach((item) => {
+    const registeredList = results.filter((r) => r.registered && r.member && r.member.phone !== state.self?.phone);
+    const unregisteredList = results.filter((r) => !r.registered && r.phone);
+
+    const addSectionHeading = (text) => {
+      const h = document.createElement("div");
+      h.style.fontSize = "0.75rem";
+      h.style.fontWeight = "700";
+      h.style.color = "#475569";
+      h.style.marginTop = "6px";
+      h.style.textTransform = "uppercase";
+      h.textContent = text;
+      el.contactsResultsList.appendChild(h);
+    };
+
+    const appendRow = (item) => {
       const row = document.createElement("div");
       row.className = "expense-row";
 
@@ -1330,19 +1345,58 @@
 
       row.append(info, actions);
       el.contactsResultsList.appendChild(row);
-    });
+    };
+
+    if (registeredList.length > 0) {
+      addSectionHeading(`✅ RAJWADEE par hain (${registeredList.length})`);
+      registeredList.forEach(appendRow);
+    }
+
+    if (unregisteredList.length > 0) {
+      addSectionHeading(`📲 Invite bhejein (${unregisteredList.length})`);
+      unregisteredList.slice(0, 150).forEach(appendRow);
+    }
   }
 
-  function checkAndConnectContacts(list) {
+  function checkAndConnectContacts(list, silentToast = false) {
     socket.emit("contacts:check", { contacts: list, autoConnect: true }, (res) => {
-      if (!res?.ok) return showToast("Contacts check fail hua.");
+      if (!res?.ok) {
+        if (!silentToast) showToast("Contacts check fail hua.");
+        return;
+      }
       if (Array.isArray(res.contacts)) {
         state.contacts = res.contacts;
         renderChatsList();
         renderContactsTab();
       }
+      if (!silentToast) {
+        const found = (res.results || []).filter((r) => r.registered).length;
+        showToast(
+          found > 0
+            ? `${found} contact(s) RAJWADEE par mil gaye ✅`
+            : `${(res.results || []).length} contacts check ho gaye!`
+        );
+      }
       renderContactResults(res.results || []);
     });
+  }
+
+  function getNativeContactsPlugin() {
+    return window.Capacitor?.Plugins?.ContactsReader || null;
+  }
+
+  async function maybeAutoSyncNativeContacts() {
+    const nativePlugin = getNativeContactsPlugin();
+    if (!nativePlugin || typeof nativePlugin.hasPermission !== "function") return;
+    try {
+      const perm = await nativePlugin.hasPermission();
+      if (perm?.granted) {
+        const data = await nativePlugin.getContacts();
+        if (Array.isArray(data?.contacts) && data.contacts.length > 0) {
+          checkAndConnectContacts(data.contacts, true);
+        }
+      }
+    } catch {}
   }
 
   el.headerContactsBtn.addEventListener("click", () => (el.contactsModal.hidden = false));
@@ -1350,6 +1404,29 @@
   el.contactsCloseBtn.addEventListener("click", () => (el.contactsModal.hidden = true));
 
   el.pickContactsBtn.addEventListener("click", async () => {
+    const nativePlugin = getNativeContactsPlugin();
+    if (nativePlugin) {
+      try {
+        showToast("Contacts load ho rahe hain...");
+        const data = await nativePlugin.getContacts();
+        const list = Array.isArray(data?.contacts) ? data.contacts : [];
+        if (list.length > 0) {
+          checkAndConnectContacts(list, false);
+        } else {
+          showToast("Phone mein koi 10-digit contact number nahi mila.");
+        }
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (msg.includes("PERMISSION_DENIED")) {
+          showToast("Settings → Apps → RAJWADEE → Permissions → Contacts → Allow karein.");
+        } else {
+          showToast("Naya APK install karke ya niche number likh kar Check karein.");
+          el.manualPhoneInput.focus();
+        }
+      }
+      return;
+    }
+
     if ("contacts" in navigator && "ContactsManager" in window) {
       try {
         const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
@@ -1358,10 +1435,11 @@
           const name = (c.name && c.name[0]) || "Contact";
           for (const tel of c.tel || []) normalized.push({ name, phone: tel });
         }
-        if (normalized.length > 0) checkAndConnectContacts(normalized);
+        if (normalized.length > 0) checkAndConnectContacts(normalized, false);
         else showToast("Koi number select nahi hua.");
       } catch {
-        showToast("Contact access cancel ho gaya.");
+        showToast("Niche 10-digit number likh kar Check dabayein.");
+        el.manualPhoneInput.focus();
       }
     } else {
       showToast("Niche 10-digit mobile number likh kar Check dabayein.");

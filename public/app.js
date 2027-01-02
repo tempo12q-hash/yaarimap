@@ -109,6 +109,11 @@
     nameInput: $("name-input"),
     phoneInput: $("phone-input"),
     colorPicker: $("color-picker"),
+    otpStep: $("otp-step"),
+    otpInput: $("otp-input"),
+    otpChangePhoneBtn: $("otp-change-phone-btn"),
+    otpResendBtn: $("otp-resend-btn"),
+    joinSubmitBtn: $("join-submit-btn"),
     joinError: $("join-error"),
     headerUserPhone: $("header-user-phone"),
     headerUsersCount: $("header-users-count"),
@@ -423,7 +428,42 @@
     }
   });
 
-  // ===== LOGIN / AUTO-LOGIN (Mobile Number Only) =====
+  // ===== LOGIN / ONE-TIME SMS OTP VERIFICATION =====
+  let otpStepActive = false;
+  let resendTimer = null;
+  let resendLeft = 0;
+
+  function setOtpStepUI(active) {
+    otpStepActive = active;
+    if (el.otpStep) el.otpStep.hidden = !active;
+    if (el.nameInput) el.nameInput.disabled = active;
+    if (el.phoneInput) el.phoneInput.disabled = active;
+    if (el.joinSubmitBtn) el.joinSubmitBtn.textContent = active ? "Verify & Shuru Karein" : "OTP Bhejein";
+    if (active && el.otpInput) {
+      el.otpInput.value = "";
+      setTimeout(() => el.otpInput.focus(), 50);
+    }
+  }
+
+  function startResendCooldown(sec = 30) {
+    clearInterval(resendTimer);
+    resendLeft = sec;
+    const tick = () => {
+      if (!el.otpResendBtn) return;
+      if (resendLeft > 0) {
+        el.otpResendBtn.disabled = true;
+        el.otpResendBtn.textContent = `Resend (${resendLeft}s)`;
+        resendLeft--;
+      } else {
+        el.otpResendBtn.disabled = false;
+        el.otpResendBtn.textContent = "Resend OTP";
+        clearInterval(resendTimer);
+      }
+    };
+    tick();
+    resendTimer = setInterval(tick, 1000);
+  }
+
   function initColorPicker() {
     el.colorPicker.innerHTML = "";
     AVATAR_COLORS.forEach((color) => {
@@ -445,6 +485,47 @@
     el.joinError.hidden = false;
   }
 
+  function requestOtpForLogin() {
+    el.joinError.hidden = true;
+    const name = el.nameInput.value.trim();
+    const phone = sanitizePhone(el.phoneInput.value.trim());
+    if (!name) return showJoinError("Apna naam likhein.");
+    if (!phone) return showJoinError("Valid 10-digit mobile number daalein.");
+
+    if (el.joinSubmitBtn) el.joinSubmitBtn.disabled = true;
+    socket.emit("auth:request-otp", { name, phone }, (res) => {
+      if (el.joinSubmitBtn) el.joinSubmitBtn.disabled = false;
+      if (!res?.ok) return showJoinError(res?.error || "OTP send nahi ho paaya.");
+      setOtpStepUI(true);
+      startResendCooldown(res.cooldownSec || 30);
+      showToast(res.demoOtp ? `Demo OTP: ${res.demoOtp}` : `OTP +91${phone} par bhej diya gaya!`);
+    });
+  }
+
+  function verifyOtpAndLogin() {
+    el.joinError.hidden = true;
+    const name = el.nameInput.value.trim();
+    const phone = sanitizePhone(el.phoneInput.value.trim());
+    const otp = (el.otpInput?.value || "").replace(/\D/g, "");
+    if (otp.length !== 6) return showJoinError("6-digit OTP daalein.");
+
+    if (el.joinSubmitBtn) el.joinSubmitBtn.disabled = true;
+    socket.emit(
+      "auth:verify-otp",
+      { name, phone, otp, color: state.selectedColor, deviceId: state.deviceId },
+      (res) => {
+        if (el.joinSubmitBtn) el.joinSubmitBtn.disabled = false;
+        if (!res?.ok) return showJoinError(res?.error || "OTP verify nahi hua.");
+        if (res.sessionToken) {
+          localStorage.setItem("rathore_session_token", res.sessionToken);
+        }
+        setOtpStepUI(false);
+        clearInterval(resendTimer);
+        onAuthenticated(res, false);
+      }
+    );
+  }
+
   function initLoginForm() {
     updateSoundBtn();
     if (localStorage.getItem("rathore_app_pin")) el.setPinBtn.textContent = "🔒 Lock ON";
@@ -453,6 +534,7 @@
     const savedName = localStorage.getItem("rathore_name") || "";
     const savedPhone = localStorage.getItem("rathore_phone") || "";
     const savedColor = localStorage.getItem("rathore_color");
+    const savedToken = localStorage.getItem("rathore_session_token") || "";
     const loggedIn = localStorage.getItem("rathore_logged_in") === "1";
 
     state.selectedColor =
@@ -464,12 +546,22 @@
     el.nameInput.value = savedName;
     el.phoneInput.value = savedPhone;
 
-    el.joinForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      loginWithPhone(el.nameInput.value.trim(), el.phoneInput.value.trim(), false);
+    el.otpChangePhoneBtn?.addEventListener("click", () => {
+      clearInterval(resendTimer);
+      setOtpStepUI(false);
+      el.joinError.hidden = true;
+    });
+    el.otpResendBtn?.addEventListener("click", () => {
+      if (resendLeft <= 0) requestOtpForLogin();
     });
 
-    if (loggedIn && savedName && sanitizePhone(savedPhone)) {
+    el.joinForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (otpStepActive) verifyOtpAndLogin();
+      else requestOtpForLogin();
+    });
+
+    if (loggedIn && savedToken && savedName && sanitizePhone(savedPhone)) {
       el.joinScreen.hidden = true;
       el.appScreen.hidden = false;
       state.self = { phone: sanitizePhone(savedPhone), name: savedName, color: state.selectedColor };
@@ -479,75 +571,85 @@
     }
   }
 
+  function onAuthenticated(res, silent) {
+    localStorage.setItem("rathore_name", res.self.name);
+    localStorage.setItem("rathore_phone", res.self.phone);
+    localStorage.setItem("rathore_color", res.self.color);
+    localStorage.setItem("rathore_logged_in", "1");
+
+    state.selfId = res.selfId;
+    state.self = res.self;
+    state.contacts = res.contacts || [];
+    state.allUsers = Array.isArray(res.allUsers) ? res.allUsers : [];
+    state.groups = res.groups || [];
+    state.dmSummaries = res.dmSummaries || {};
+    state.meetupSpot = res.meetupSpot || null;
+    state.expenses = res.expenses || [];
+    state.hasAutoFitted = false;
+
+    el.headerUserPhone.textContent = res.self.phone;
+    el.joinScreen.hidden = true;
+    el.appScreen.hidden = false;
+
+    renderChatsList();
+    renderContactsTab();
+    renderAllUsersSection();
+    flushOutbox();
+
+    if (state.activeChat) {
+      const cur = state.activeChat;
+      socket.emit("chat:open", { targetType: cur.targetType, targetId: cur.targetId }, (openRes) => {
+        if (!openRes?.ok) return;
+        const merged = mergeMessages(
+          getCachedMessages(cur.targetType, cur.targetId),
+          openRes.messages || []
+        );
+        state.messagesCache.set(threadKey(cur.targetType, cur.targetId), merged);
+        saveThreadBackup(cur.targetType, cur.targetId, merged);
+        if (
+          state.activeTab === "chat" &&
+          state.activeChat?.targetType === cur.targetType &&
+          state.activeChat?.targetId === cur.targetId
+        ) {
+          renderCurrentConversation();
+        }
+      });
+    }
+
+    reportBattery();
+    maybeAutoResumeLocation();
+    maybeAutoSyncNativeContacts();
+
+    if (!silent) {
+      switchTab("chats");
+      showToast(`Verified! Welcome ${res.self.name} ✅`);
+    }
+  }
+
   function loginWithPhone(name, rawPhone, silent = false) {
     el.joinError.hidden = true;
     const phone = sanitizePhone(rawPhone);
-    if (!name) return showJoinError("Apna naam likhein.");
-    if (!phone) return showJoinError("Valid 10-digit mobile number daalein.");
+    const sessionToken = localStorage.getItem("rathore_session_token") || "";
+    if (!name || !phone || !sessionToken) {
+      el.appScreen.hidden = true;
+      el.joinScreen.hidden = false;
+      setOtpStepUI(false);
+      return;
+    }
 
     socket.emit(
       "auth:login",
-      { name, phone, color: state.selectedColor, deviceId: state.deviceId },
+      { name, phone, color: state.selectedColor, deviceId: state.deviceId, sessionToken },
       (res) => {
         if (!res || !res.ok) {
+          localStorage.removeItem("rathore_logged_in");
+          localStorage.removeItem("rathore_session_token");
           el.appScreen.hidden = true;
           el.joinScreen.hidden = false;
-          return showJoinError(res?.error || "Login nahi ho paaya.");
+          setOtpStepUI(false);
+          return showJoinError(res?.error || "Security ke liye OTP verify karein.");
         }
-
-        localStorage.setItem("rathore_name", res.self.name);
-        localStorage.setItem("rathore_phone", res.self.phone);
-        localStorage.setItem("rathore_color", res.self.color);
-        localStorage.setItem("rathore_logged_in", "1");
-
-        state.selfId = res.selfId;
-        state.self = res.self;
-        state.contacts = res.contacts || [];
-        state.allUsers = Array.isArray(res.allUsers) ? res.allUsers : [];
-        state.groups = res.groups || [];
-        state.dmSummaries = res.dmSummaries || {};
-        state.meetupSpot = res.meetupSpot || null;
-        state.expenses = res.expenses || [];
-        state.hasAutoFitted = false;
-
-        el.headerUserPhone.textContent = res.self.phone;
-        el.joinScreen.hidden = true;
-        el.appScreen.hidden = false;
-
-        renderChatsList();
-        renderContactsTab();
-        renderAllUsersSection();
-        flushOutbox();
-
-        // Resync currently open conversation so no messages sent while offline are ever missed!
-        if (state.activeChat) {
-          const cur = state.activeChat;
-          socket.emit("chat:open", { targetType: cur.targetType, targetId: cur.targetId }, (openRes) => {
-            if (!openRes?.ok) return;
-            const merged = mergeMessages(
-              getCachedMessages(cur.targetType, cur.targetId),
-              openRes.messages || []
-            );
-            state.messagesCache.set(threadKey(cur.targetType, cur.targetId), merged);
-            saveThreadBackup(cur.targetType, cur.targetId, merged);
-            if (
-              state.activeTab === "chat" &&
-              state.activeChat?.targetType === cur.targetType &&
-              state.activeChat?.targetId === cur.targetId
-            ) {
-              renderCurrentConversation();
-            }
-          });
-        }
-
-        reportBattery();
-        maybeAutoResumeLocation();
-        maybeAutoSyncNativeContacts();
-
-        if (!silent) {
-          switchTab("chats");
-          showToast(`Welcome ${res.self.name}!`);
-        }
+        onAuthenticated(res, silent);
       }
     );
   }
@@ -557,13 +659,17 @@
     stopLocationSharing(false, true);
     socket.emit("auth:logout");
     localStorage.removeItem("rathore_logged_in");
+    localStorage.removeItem("rathore_session_token");
     state.self = null;
     state.contacts = [];
+    state.allUsers = [];
     state.groups = [];
     state.activeChat = null;
     state.unreadCounts.clear();
     updateUnreadBadge();
+    renderAllUsersSection();
     clearAllMarkers();
+    setOtpStepUI(false);
     el.appScreen.hidden = true;
     el.joinScreen.hidden = false;
     showToast("Aap logout ho gaye.");

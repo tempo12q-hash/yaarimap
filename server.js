@@ -24,6 +24,114 @@ const OWNER_KEY = String(process.env.OWNER_KEY || "").trim();
 function isOwnerPhone(phone) {
   return Boolean(phone && OWNER_PHONES.has(sanitizePhone(phone)));
 }
+
+// ===== REAL SMS OTP CONFIGURATION =====
+const FAST2SMS_API_KEY = String(process.env.FAST2SMS_API_KEY || "").trim();
+const TWOFACTOR_API_KEY = String(process.env.TWOFACTOR_API_KEY || "").trim();
+const TWILIO_ACCOUNT_SID = String(process.env.TWILIO_ACCOUNT_SID || "").trim();
+const TWILIO_AUTH_TOKEN = String(process.env.TWILIO_AUTH_TOKEN || "").trim();
+const TWILIO_FROM_NUMBER = String(process.env.TWILIO_FROM_NUMBER || "").trim();
+const DEMO_OTP_MODE = String(process.env.DEMO_OTP_MODE || "").trim() === "1";
+
+const OTP_EXPIRY_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_PER_WINDOW = 5;
+const OTP_WINDOW_MS = 15 * 60 * 1000;
+
+// phone -> { hash, expiresAt, attempts, lastSentAt, history: number[] }
+const pendingOtps = new Map();
+
+function hashSecret(val) {
+  return crypto.createHash("sha256").update(String(val || "")).digest("hex");
+}
+
+function safeEqualHex(a, b) {
+  try {
+    const bufA = Buffer.from(String(a || ""), "hex");
+    const bufB = Buffer.from(String(b || ""), "hex");
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+}
+
+function generateOtpProviderConfigured() {
+  return Boolean(
+    FAST2SMS_API_KEY ||
+      TWOFACTOR_API_KEY ||
+      (TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_FROM_NUMBER) ||
+      DEMO_OTP_MODE
+  );
+}
+
+async function sendSmsOtp(phone10, otpCode) {
+  const message = `Your RAJWADEE verification OTP is ${otpCode}. Do not share this code with anyone.`;
+
+  if (FAST2SMS_API_KEY) {
+    const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+      method: "POST",
+      headers: {
+        authorization: FAST2SMS_API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        route: "q",
+        message,
+        language: "english",
+        numbers: phone10,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.return === false) {
+      throw new Error(data.message || "Fast2SMS OTP send failed.");
+    }
+    return { provider: "fast2sms" };
+  }
+
+  if (TWOFACTOR_API_KEY) {
+    const url = `https://2factor.in/API/V1/${encodeURIComponent(TWOFACTOR_API_KEY)}/SMS/+91${encodeURIComponent(phone10)}/${encodeURIComponent(otpCode)}`;
+    const res = await fetch(url);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || String(data.Status || "").toLowerCase() !== "success") {
+      throw new Error(data.Details || "2Factor OTP send failed.");
+    }
+    return { provider: "2factor" };
+  }
+
+  if (TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_FROM_NUMBER) {
+    const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+    const body = new URLSearchParams({
+      To: `+91${phone10}`,
+      From: TWILIO_FROM_NUMBER,
+      Body: message,
+    });
+    const res = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(TWILIO_ACCOUNT_SID)}/Messages.json`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: body.toString(),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || "Twilio OTP send failed.");
+    }
+    return { provider: "twilio" };
+  }
+
+  if (DEMO_OTP_MODE) {
+    console.log(`[DEMO_OTP_MODE] OTP for ${phone10}: ${otpCode}`);
+    return { provider: "demo", demoOtp: otpCode };
+  }
+
+  throw new Error("SMS OTP provider set nahi hai. Render Environment mein FAST2SMS_API_KEY, TWOFACTOR_API_KEY, ya TWILIO_* set karein.");
+}
 // 0 = Keep forever until deleted
 const RETENTION_DAYS =
   process.env.CHAT_RETENTION_DAYS !== undefined
@@ -325,6 +433,7 @@ function loadDb() {
         name: sanitizeName(u.name) || phone,
         color: sanitizeColor(u.color),
         deviceId: sanitizeDeviceId(u.deviceId),
+        sessionTokenHash: typeof u.sessionTokenHash === "string" ? u.sessionTokenHash : "",
         contacts: Array.isArray(u.contacts) ? Array.from(new Set(u.contacts.map(sanitizePhone).filter(Boolean))) : [],
         lastSeen: Number(u.lastSeen) || Date.now(),
         joinedAt: Number(u.joinedAt) || Date.now(),
@@ -619,24 +728,132 @@ io.on("connection", (socket) => {
     return users.get(myPhone);
   }
 
-  // WhatsApp-style Login / Register with ONLY Name + 10-digit Mobile Number
-  socket.on("auth:login", (payload = {}, ack) => {
+  // Helper to attach authenticated user to socket & respond with app state
+  function completeLoginResponse(user, sessionToken, respond) {
+    if (myPhone && myPhone !== user.phone) detachSocket();
+    myPhone = user.phone;
+    onlineSockets.set(socket.id, { id: socket.id, phone: user.phone, location: null, battery: null });
+    if (!phoneToSockets.has(user.phone)) phoneToSockets.set(user.phone, new Set());
+    phoneToSockets.get(user.phone).add(socket.id);
+
+    scheduleSave();
+    notifyPresenceUpdate(user.phone);
+
+    const allUsersSnapshot = OWNER_PHONES.size > 0 ? serializeAllUsers() : [];
+    for (const op of OWNER_PHONES) {
+      emitToPhone(op, "users:updated", { count: users.size, users: allUsersSnapshot });
+    }
+
+    let relevantCall = null;
+    for (const c of activeCalls.values()) {
+      if (getCallTargets(c).includes(user.phone)) {
+        relevantCall = serializeCall(c);
+        break;
+      }
+    }
+
+    const isOwner = isOwnerPhone(user.phone);
+    respond({
+      ok: true,
+      sessionToken: sessionToken || undefined,
+      selfId: socket.id,
+      self: { phone: user.phone, name: user.name, color: user.color, isOwner },
+      contacts: serializeContactsFor(user.phone),
+      allUsers: isOwner ? allUsersSnapshot : [],
+      groups: serializeGroupsFor(user.phone),
+      dmSummaries: serializeDmSummariesFor(user.phone),
+      meetupSpot: globalMeetupSpot,
+      expenses: globalExpenses,
+      activeCall: relevantCall,
+      totalRegisteredUsers: isOwner ? users.size : 0,
+    });
+  }
+
+  // Step 1: Request 6-digit SMS OTP
+  socket.on("auth:request-otp", async (payload = {}, ack) => {
     const respond = typeof ack === "function" ? ack : () => {};
     const phone = sanitizePhone(payload.phone);
     const name = sanitizeName(payload.name);
+    if (!phone) return respond({ ok: false, error: "Valid 10-digit mobile number daalein." });
+    if (!name) return respond({ ok: false, error: "Apna naam likhein." });
+    if (!generateOtpProviderConfigured()) {
+      return respond({
+        ok: false,
+        error: "SMS OTP abhi configure nahi hai. Render Environment mein FAST2SMS_API_KEY, TWOFACTOR_API_KEY, ya TWILIO_* set karein.",
+      });
+    }
+
+    const now = Date.now();
+    const prev = pendingOtps.get(phone);
+    if (prev && now - prev.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - prev.lastSentAt)) / 1000);
+      return respond({ ok: false, error: `${waitSec} sec baad OTP resend karein.` });
+    }
+    const history = (prev?.history || []).filter((ts) => now - ts < OTP_WINDOW_MS);
+    if (history.length >= OTP_MAX_PER_WINDOW) {
+      return respond({ ok: false, error: "Bahut zyada OTP requests. 15 min baad try karein." });
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    try {
+      const sent = await sendSmsOtp(phone, otpCode);
+      history.push(now);
+      pendingOtps.set(phone, {
+        hash: hashSecret(`${phone}:${otpCode}`),
+        expiresAt: now + OTP_EXPIRY_MS,
+        attempts: 0,
+        lastSentAt: now,
+        history,
+      });
+      const res = {
+        ok: true,
+        phone,
+        cooldownSec: Math.ceil(OTP_RESEND_COOLDOWN_MS / 1000),
+      };
+      if (DEMO_OTP_MODE && sent.demoOtp) {
+        res.demoOtp = sent.demoOtp;
+      }
+      respond(res);
+    } catch (err) {
+      respond({ ok: false, error: err?.message || "OTP bhejne mein error aaya." });
+    }
+  });
+
+  // Step 2: Verify 6-digit OTP and issue permanent sessionToken
+  socket.on("auth:verify-otp", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    const phone = sanitizePhone(payload.phone);
+    const name = sanitizeName(payload.name);
+    const otp = String(payload.otp || "").replace(/\D/g, "");
     const deviceId = sanitizeDeviceId(payload.deviceId) || socket.id;
 
-    if (!phone) {
-      return respond({ ok: false, error: "Valid 10-digit mobile number daalein." });
+    if (!phone) return respond({ ok: false, error: "Valid 10-digit mobile number daalein." });
+    if (!name) return respond({ ok: false, error: "Apna naam likhein." });
+    if (otp.length !== 6) return respond({ ok: false, error: "6-digit OTP daalein." });
+
+    const entry = pendingOtps.get(phone);
+    if (!entry) return respond({ ok: false, error: "Pehle OTP mangwayein (ya OTP expire ho gaya)." });
+    if (Date.now() > entry.expiresAt) {
+      pendingOtps.delete(phone);
+      return respond({ ok: false, error: "OTP expire ho gaya. Naya OTP mangwayein." });
     }
-    if (!name) {
-      return respond({ ok: false, error: "Apna naam likhein." });
+    if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+      pendingOtps.delete(phone);
+      return respond({ ok: false, error: "Bahut galat attempts. Naya OTP mangwayein." });
     }
 
-    // Detach previous phone if switching account on same socket
-    if (myPhone && myPhone !== phone) {
-      detachSocket();
+    entry.attempts++;
+    const candidateHash = hashSecret(`${phone}:${otp}`);
+    if (!safeEqualHex(candidateHash, entry.hash)) {
+      return respond({
+        ok: false,
+        error: `Galat OTP! (${OTP_MAX_ATTEMPTS - entry.attempts} attempts bache hain)`,
+      });
     }
+
+    pendingOtps.delete(phone);
+    const sessionToken = crypto.randomBytes(32).toString("hex");
+    const sessionTokenHash = hashSecret(sessionToken);
 
     let user = users.get(phone);
     if (!user) {
@@ -645,6 +862,7 @@ io.on("connection", (socket) => {
         name,
         color: sanitizeColor(payload.color, users.size),
         deviceId,
+        sessionTokenHash,
         contacts: [],
         lastSeen: Date.now(),
         joinedAt: Date.now(),
@@ -653,47 +871,32 @@ io.on("connection", (socket) => {
     } else {
       user.name = name;
       user.deviceId = deviceId;
+      user.sessionTokenHash = sessionTokenHash;
       if (payload.color) user.color = sanitizeColor(payload.color);
       user.lastSeen = Date.now();
     }
 
-    myPhone = phone;
-    onlineSockets.set(socket.id, { id: socket.id, phone, location: null, battery: null });
-    if (!phoneToSockets.has(phone)) phoneToSockets.set(phone, new Set());
-    phoneToSockets.get(phone).add(socket.id);
+    saveDbNow();
+    completeLoginResponse(user, sessionToken, respond);
+  });
 
-    scheduleSave();
-    notifyPresenceUpdate(phone);
+  // Auto-Login (ONLY allowed with valid OTP-verified sessionToken!)
+  socket.on("auth:login", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    const phone = sanitizePhone(payload.phone);
+    const name = sanitizeName(payload.name);
+    const token = String(payload.sessionToken || "").trim();
 
-    // Notify ONLY owner sockets about updated total users list
-    const allUsersSnapshot = OWNER_PHONES.size > 0 ? serializeAllUsers() : [];
-    for (const op of OWNER_PHONES) {
-      emitToPhone(op, "users:updated", { count: users.size, users: allUsersSnapshot });
+    if (!phone) return respond({ ok: false, requireOtp: true, error: "Valid 10-digit mobile number daalein." });
+    const user = users.get(phone);
+    if (!user || !user.sessionTokenHash || !token || !safeEqualHex(hashSecret(token), user.sessionTokenHash)) {
+      return respond({ ok: false, requireOtp: true, error: "Security ke liye OTP verify karein." });
     }
 
-    // Find any active call relevant to this user
-    let relevantCall = null;
-    for (const c of activeCalls.values()) {
-      if (getCallTargets(c).includes(phone)) {
-        relevantCall = serializeCall(c);
-        break;
-      }
-    }
-
-    const isOwner = isOwnerPhone(phone);
-    respond({
-      ok: true,
-      selfId: socket.id,
-      self: { phone: user.phone, name: user.name, color: user.color, isOwner },
-      contacts: serializeContactsFor(phone),
-      allUsers: isOwner ? allUsersSnapshot : [],
-      groups: serializeGroupsFor(phone),
-      dmSummaries: serializeDmSummariesFor(phone),
-      meetupSpot: globalMeetupSpot,
-      expenses: globalExpenses,
-      activeCall: relevantCall,
-      totalRegisteredUsers: isOwner ? users.size : 0,
-    });
+    if (name) user.name = name;
+    if (payload.color) user.color = sanitizeColor(payload.color);
+    user.lastSeen = Date.now();
+    completeLoginResponse(user, null, respond);
   });
 
   // Owner-only: Fetch all registered app users (count + name + phone + online status)

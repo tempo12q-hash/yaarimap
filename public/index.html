@@ -56,15 +56,24 @@
           <div id="color-picker" class="color-picker" aria-label="Choose avatar color"></div>
         </div>
 
+        <div id="otp-step" class="field" hidden>
+          <span>6-Digit OTP</span>
+          <input id="otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="text-align:center;font-size:1.25rem;letter-spacing:0.35em;font-weight:700;" />
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
+            <button type="button" id="otp-change-phone-btn" class="btn btn-secondary btn-sm">← Number Badlein</button>
+            <button type="button" id="otp-resend-btn" class="btn btn-secondary btn-sm">Resend OTP</button>
+          </div>
+        </div>
+
         <p id="join-error" class="error-text" hidden></p>
 
         <button type="submit" id="join-submit-btn" class="btn btn-primary btn-block">
-          Shuru Karein
+          OTP Bhejein
         </button>
       </form>
 
       <div class="privacy-note">
-        🔒 <strong>Auto-Login & Safe Chats:</strong> Ek baar number daalne ke baad dobara login nahi karna padega. Chats jab tak delete na karo safe rahengi.
+        🔒 <strong>OTP Secure Login:</strong> WhatsApp ki tarah pehli baar 6-digit OTP verify hoga, uske baad auto-login rahega — koi aur aapke number se login nahi kar sakta!
       </div>
     </div>
   </section>

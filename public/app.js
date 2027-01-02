@@ -1264,10 +1264,12 @@
     }
   }
 
+  const DIRECT_APK_URL =
+    "https://github.com/tempo12q-hash/yaarimap/releases/latest/download/RAJWADEE.apk";
+
   // ===== PHONE CONTACTS AUTO-CONNECT & SMS/WHATSAPP INVITE =====
   function buildInviteMessage() {
-    const url = window.location.origin;
-    return `RAJWADEE app download karo! Hum sab mobile number se direct chat, call aur live location share kar rahe hain.\nDownload/Open: ${url}`;
+    return `RAJWADEE App direct download karo (1-tap APK):\n${DIRECT_APK_URL}\n\nInstall karke apna 10-digit mobile number daalo aur direct chat, call & live location share karo!`;
   }
 
   function renderContactResults(results) {
@@ -2068,19 +2070,18 @@
 
   // ===== SHARE APP LINK =====
   async function shareAppLink() {
-    const url = window.location.origin;
     const text = buildInviteMessage();
     try {
       if (navigator.share) {
-        await navigator.share({ title: "RAJWADEE App", text });
+        await navigator.share({ title: "RAJWADEE App Download", text });
         return;
       }
     } catch {}
     try {
-      await navigator.clipboard.writeText(url);
-      showToast("App link copy ho gaya!");
+      await navigator.clipboard.writeText(DIRECT_APK_URL);
+      showToast("Direct APK download link copy ho gaya!");
     } catch {
-      window.prompt("Link copy karein:", url);
+      window.prompt("Direct APK link copy karein:", DIRECT_APK_URL);
     }
   }
 

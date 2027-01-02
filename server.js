@@ -29,6 +29,14 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "7d" }));
 
+const DIRECT_APK_URL =
+  process.env.DIRECT_APK_URL ||
+  "https://github.com/tempo12q-hash/yaarimap/releases/latest/download/RAJWADEE.apk";
+
+app.get("/download", (_req, res) => {
+  res.redirect(302, DIRECT_APK_URL);
+});
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,

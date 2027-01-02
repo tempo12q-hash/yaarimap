@@ -1,4 +1,4 @@
-const CACHE_NAME = "rajwadee-v9";
+const CACHE_NAME = "rajwadee-v10";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

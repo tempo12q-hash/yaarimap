@@ -11,9 +11,13 @@ const io = new Server(server);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ROOM_SIZE = Number(process.env.MAX_ROOM_SIZE) || 20;
-const MAX_HISTORY = 2000;
-const RETENTION_DAYS = Number(process.env.CHAT_RETENTION_DAYS) || 10;
-const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const MAX_HISTORY = 5000;
+// 0 = Keep forever until deleted (or set e.g. 30 for 30 days)
+const RETENTION_DAYS =
+  process.env.CHAT_RETENTION_DAYS !== undefined
+    ? Math.max(0, Number(process.env.CHAT_RETENTION_DAYS) || 0)
+    : 0;
+const RETENTION_MS = RETENTION_DAYS > 0 ? RETENTION_DAYS * 24 * 60 * 60 * 1000 : 0;
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
@@ -23,10 +27,10 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(express.static(path.join(__dirname, "public")));
-app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "1d" }));
+app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "7d" }));
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, rooms: rooms.size });
+  res.json({ ok: true, rooms: rooms.size, retentionDays: RETENTION_DAYS });
 });
 
 const ALLOWED_MIME = {
@@ -39,9 +43,14 @@ const ALLOWED_MIME = {
   "video/webm": ".webm",
   "video/quicktime": ".mov",
   "video/3gpp": ".3gp",
+  "audio/webm": ".webm",
+  "audio/ogg": ".ogg",
+  "audio/mp4": ".m4a",
+  "audio/mpeg": ".mp3",
+  "audio/aac": ".aac",
+  "audio/wav": ".wav",
 };
 
-// Lightweight zero-dependency binary upload endpoint for photos & videos
 app.post("/api/upload", (req, res) => {
   const rawType = String(req.headers["content-type"] || "")
     .split(";")[0]
@@ -49,7 +58,7 @@ app.post("/api/upload", (req, res) => {
     .toLowerCase();
   const ext = ALLOWED_MIME[rawType];
   if (!ext) {
-    return res.status(400).json({ ok: false, error: "Sirf photo (JPG/PNG/WEBP/GIF) ya video (MP4/WEBM/MOV) allowed hai." });
+    return res.status(400).json({ ok: false, error: "Sirf photo, video ya voice note audio allowed hai." });
   }
 
   const contentLength = Number(req.headers["content-length"] || 0);
@@ -88,7 +97,11 @@ app.post("/api/upload", (req, res) => {
         fs.unlink(filePath, () => {});
         return res.status(400).json({ ok: false, error: "Empty file." });
       }
-      const mediaType = rawType.startsWith("video/") ? "video" : "image";
+      const mediaType = rawType.startsWith("video/")
+        ? "video"
+        : rawType.startsWith("audio/")
+        ? "audio"
+        : "image";
       res.json({
         ok: true,
         url: `/uploads/${filename}`,
@@ -107,13 +120,7 @@ app.post("/api/upload", (req, res) => {
   });
 });
 
-// In-memory store:
-// roomCode -> {
-//   members: Map<socketId, Member>,
-//   messages: Message[],
-//   joinedDeviceIds: Set<string>,
-//   activeCall: { mode: 'audio'|'video', startedBy: string, startedByName: string, participants: Map<socketId, { id, name, color, mode }> } | null
-// }
+// roomCode -> Room
 const rooms = new Map();
 
 const AVATAR_COLORS = [
@@ -155,14 +162,38 @@ function sanitizeColor(raw, fallbackIndex = 0) {
   return AVATAR_COLORS[fallbackIndex % AVATAR_COLORS.length];
 }
 
-// Persistent 10-day chat storage (Group + Private DMs)
+function sanitizeReply(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").slice(0, 64);
+  const senderName = sanitizeName(raw.senderName);
+  const text = String(raw.text || "").trim().slice(0, 120);
+  if (!id || !senderName) return null;
+  return { id, senderName, text };
+}
+
+function isValidCoords(lat, lng) {
+  return (
+    typeof lat === "number" &&
+    typeof lng === "number" &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+// Persistent chat storage (default: keep forever until deleted)
 let saveTimer = null;
 
 function pruneExpiredMessages(list, cutoff) {
+  if (!cutoff) return list;
   return list.filter((m) => (m && typeof m.timestamp === "number" ? m.timestamp >= cutoff : true));
 }
 
 function pruneExpiredUploads(cutoff) {
+  if (!cutoff) return;
   try {
     const files = fs.readdirSync(UPLOAD_DIR);
     for (const file of files) {
@@ -178,6 +209,7 @@ function pruneExpiredUploads(cutoff) {
 }
 
 function pruneAllRooms() {
+  if (!RETENTION_MS) return;
   const cutoff = Date.now() - RETENTION_MS;
   for (const [code, room] of rooms.entries()) {
     room.messages = pruneExpiredMessages(room.messages, cutoff);
@@ -185,13 +217,6 @@ function pruneAllRooms() {
       const filtered = pruneExpiredMessages(list, cutoff);
       if (filtered.length === 0) room.dmMessages.delete(key);
       else room.dmMessages.set(key, filtered);
-    }
-    if (
-      room.members.size === 0 &&
-      room.messages.length === 0 &&
-      room.dmMessages.size === 0
-    ) {
-      rooms.delete(code);
     }
   }
   pruneExpiredUploads(cutoff);
@@ -202,11 +227,14 @@ function savePersistedRoomsNow() {
     pruneAllRooms();
     const payload = {};
     for (const [code, room] of rooms.entries()) {
-      if (room.messages.length === 0 && room.dmMessages.size === 0) continue;
       payload[code] = {
         messages: room.messages,
         dmMessages: Object.fromEntries(room.dmMessages.entries()),
         joinedDeviceIds: Array.from(room.joinedDeviceIds),
+        knownMembers: Object.fromEntries(room.knownMembers.entries()),
+        pinnedMessage: room.pinnedMessage || null,
+        meetupSpot: room.meetupSpot || null,
+        expenses: room.expenses || [],
       };
     }
     const tmpFile = `${DATA_FILE}.tmp`;
@@ -222,7 +250,7 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     savePersistedRoomsNow();
-  }, 800);
+  }, 700);
 }
 
 function loadPersistedRooms() {
@@ -230,7 +258,7 @@ function loadPersistedRooms() {
     if (!fs.existsSync(DATA_FILE)) return;
     const raw = fs.readFileSync(DATA_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    const cutoff = Date.now() - RETENTION_MS;
+    const cutoff = RETENTION_MS ? Date.now() - RETENTION_MS : 0;
     let loadedCount = 0;
 
     for (const [code, data] of Object.entries(parsed || {})) {
@@ -243,19 +271,23 @@ function loadPersistedRooms() {
         const filtered = pruneExpiredMessages(Array.isArray(list) ? list : [], cutoff);
         if (filtered.length > 0) dmMessages.set(key, filtered);
       }
-      if (messages.length === 0 && dmMessages.size === 0) continue;
       rooms.set(code, {
         members: new Map(),
+        knownMembers: new Map(Object.entries(data?.knownMembers || {})),
         messages,
         dmMessages,
         joinedDeviceIds: new Set(
           Array.isArray(data?.joinedDeviceIds) ? data.joinedDeviceIds : []
         ),
         activeCall: null,
+        pinnedMessage: data?.pinnedMessage || null,
+        meetupSpot: data?.meetupSpot || null,
+        expenses: Array.isArray(data?.expenses) ? data.expenses : [],
       });
       loadedCount++;
     }
-    console.log(`Loaded ${loadedCount} room(s) with ${RETENTION_DAYS}-day chat retention.`);
+    const label = RETENTION_DAYS > 0 ? `${RETENTION_DAYS}-day` : "permanent (until deleted)";
+    console.log(`Loaded ${loadedCount} room(s) with ${label} chat storage.`);
   } catch (err) {
     console.error("Failed to load chat history:", err.message);
   }
@@ -265,10 +297,14 @@ function getOrCreateRoom(code) {
   if (!rooms.has(code)) {
     rooms.set(code, {
       members: new Map(),
+      knownMembers: new Map(),
       messages: [],
       dmMessages: new Map(),
       joinedDeviceIds: new Set(),
       activeCall: null,
+      pinnedMessage: null,
+      meetupSpot: null,
+      expenses: [],
     });
   }
   return rooms.get(code);
@@ -276,6 +312,14 @@ function getOrCreateRoom(code) {
 
 function getDmKey(a, b) {
   return [String(a || ""), String(b || "")].sort().join("::");
+}
+
+function pushMessage(room, msg) {
+  room.messages.push(msg);
+  if (room.messages.length > MAX_HISTORY) {
+    room.messages.splice(0, room.messages.length - MAX_HISTORY);
+  }
+  scheduleSave();
 }
 
 function pushDmMessage(room, key, msg) {
@@ -297,24 +341,84 @@ function findMemberByDeviceId(room, targetDeviceId) {
   return null;
 }
 
-function pushMessage(room, msg) {
-  room.messages.push(msg);
-  if (room.messages.length > MAX_HISTORY) {
-    room.messages.splice(0, room.messages.length - MAX_HISTORY);
+function findMessage(room, msgId, peerDeviceId, selfDeviceId) {
+  if (peerDeviceId) {
+    const key = getDmKey(selfDeviceId, peerDeviceId);
+    const list = room.dmMessages.get(key) || [];
+    return { list, msg: list.find((m) => m.id === msgId) || null, key };
   }
-  scheduleSave();
+  return { list: room.messages, msg: room.messages.find((m) => m.id === msgId) || null, key: null };
 }
 
 function serializeMembers(room) {
-  return Array.from(room.members.values()).map((m) => ({
-    id: m.id,
-    deviceId: m.deviceId,
-    name: m.name,
-    color: m.color,
-    sharingLocation: Boolean(m.location),
-    location: m.location || null,
-    joinedAt: m.joinedAt,
-  }));
+  const onlineByDevice = new Map();
+  for (const m of room.members.values()) {
+    onlineByDevice.set(m.deviceId, m);
+  }
+
+  const out = [];
+  for (const m of room.members.values()) {
+    out.push({
+      id: m.id,
+      deviceId: m.deviceId,
+      name: m.name,
+      color: m.color,
+      online: true,
+      lastSeen: Date.now(),
+      sharingLocation: Boolean(m.location),
+      location: m.location || null,
+      battery: typeof m.battery === "number" ? m.battery : null,
+      joinedAt: m.joinedAt,
+    });
+  }
+
+  // Also include offline known friends so WhatsApp-style Chats list stays intact
+  for (const [devId, info] of room.knownMembers.entries()) {
+    if (onlineByDevice.has(devId)) continue;
+    out.push({
+      id: null,
+      deviceId: devId,
+      name: info.name,
+      color: info.color,
+      online: false,
+      lastSeen: info.lastSeen || null,
+      sharingLocation: false,
+      location: null,
+      battery: null,
+      joinedAt: info.joinedAt || null,
+    });
+  }
+
+  return out;
+}
+
+function serializeDmSummaries(room, selfDeviceId) {
+  const summaries = {};
+  for (const [key, list] of room.dmMessages.entries()) {
+    if (!list || list.length === 0) continue;
+    const parts = key.split("::");
+    if (parts.length !== 2) continue;
+    if (parts[0] !== selfDeviceId && parts[1] !== selfDeviceId) continue;
+    const peerDeviceId = parts[0] === selfDeviceId ? parts[1] : parts[0];
+    const last = list[list.length - 1];
+    summaries[peerDeviceId] = {
+      text:
+        last.deleted
+          ? "Message deleted"
+          : last.type === "media"
+          ? last.mediaType === "video"
+            ? "Video"
+            : last.mediaType === "audio"
+            ? "Voice note"
+            : "Photo"
+          : last.type === "location"
+          ? "Location pin"
+          : last.text || "",
+      timestamp: last.timestamp,
+      senderDeviceId: last.senderDeviceId || null,
+    };
+  }
+  return summaries;
 }
 
 function serializeCall(room) {
@@ -327,29 +431,20 @@ function serializeCall(room) {
   };
 }
 
-function cleanupRoomIfEmpty(code) {
-  const room = rooms.get(code);
-  if (
-    room &&
-    room.members.size === 0 &&
-    room.messages.length === 0 &&
-    room.dmMessages.size === 0
-  ) {
-    rooms.delete(code);
-  }
+function emitMembers(roomCode, room) {
+  io.to(roomCode).emit("room:members", {
+    roomCode,
+    maxSize: MAX_ROOM_SIZE,
+    members: serializeMembers(room),
+  });
 }
 
-function isValidCoords(lat, lng) {
-  return (
-    typeof lat === "number" &&
-    typeof lng === "number" &&
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180
-  );
+function emitToDmParticipants(room, senderMember, targetDeviceId, event, payload) {
+  io.to(senderMember.id).emit(event, payload);
+  const targetMember = findMemberByDeviceId(room, targetDeviceId);
+  if (targetMember && targetMember.id !== senderMember.id) {
+    io.to(targetMember.id).emit(event, payload);
+  }
 }
 
 io.on("connection", (socket) => {
@@ -359,7 +454,7 @@ io.on("connection", (socket) => {
     const respond = typeof ack === "function" ? ack : () => {};
     const roomCode = sanitizeRoomCode(payload.roomCode);
     const name = sanitizeName(payload.name);
-    const deviceId = sanitizeDeviceId(payload.deviceId);
+    const deviceId = sanitizeDeviceId(payload.deviceId) || socket.id;
     const isSilentRejoin = Boolean(payload.silent);
 
     if (roomCode.length < 3) {
@@ -374,35 +469,38 @@ io.on("connection", (socket) => {
     }
 
     const room = getOrCreateRoom(roomCode);
-
-    if (!room.members.has(socket.id) && room.members.size >= MAX_ROOM_SIZE) {
+    const existingOnline = findMemberByDeviceId(room, deviceId);
+    if (!existingOnline && room.members.size >= MAX_ROOM_SIZE) {
       return respond({
         ok: false,
         error: `Yeh room full hai (max ${MAX_ROOM_SIZE} friends).`,
       });
     }
 
-    const color = sanitizeColor(payload.color, room.members.size);
+    const color = sanitizeColor(payload.color, room.knownMembers.size);
     const member = {
       id: socket.id,
-      deviceId: deviceId || socket.id,
+      deviceId,
       name,
       color,
-      location: null,
+      location: existingOnline?.location || null,
+      battery: existingOnline?.battery ?? null,
       joinedAt: Date.now(),
     };
 
-    const alreadyJoinedBefore =
-      isSilentRejoin || (deviceId && room.joinedDeviceIds.has(deviceId));
+    const alreadyJoinedBefore = isSilentRejoin || room.joinedDeviceIds.has(deviceId);
 
     room.members.set(socket.id, member);
-    if (deviceId) {
-      room.joinedDeviceIds.add(deviceId);
-    }
+    room.joinedDeviceIds.add(deviceId);
+    room.knownMembers.set(deviceId, {
+      name,
+      color,
+      lastSeen: Date.now(),
+      joinedAt: room.knownMembers.get(deviceId)?.joinedAt || Date.now(),
+    });
     currentRoomCode = roomCode;
     socket.join(roomCode);
 
-    // Only emit the "joined" system message the FIRST time this user joins the room
     if (!alreadyJoinedBefore) {
       const joinNotice = {
         id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -412,30 +510,30 @@ io.on("connection", (socket) => {
       };
       pushMessage(room, joinNotice);
       socket.to(roomCode).emit("chat:message", joinNotice);
+    } else {
+      scheduleSave();
     }
 
-    io.to(roomCode).emit("room:members", {
-      roomCode,
-      maxSize: MAX_ROOM_SIZE,
-      members: serializeMembers(room),
-    });
+    emitMembers(roomCode, room);
 
     respond({
       ok: true,
       selfId: socket.id,
+      deviceId,
       roomCode,
       maxSize: MAX_ROOM_SIZE,
       members: serializeMembers(room),
       messages: room.messages,
+      dmSummaries: serializeDmSummaries(room, deviceId),
+      pinnedMessage: room.pinnedMessage || null,
+      meetupSpot: room.meetupSpot || null,
+      expenses: room.expenses || [],
       activeCall: serializeCall(room),
-      self: {
-        id: member.id,
-        name: member.name,
-        color: member.color,
-      },
+      self: { id: member.id, deviceId, name: member.name, color: member.color },
     });
   });
 
+  // Group text message
   socket.on("chat:send", (payload = {}, ack) => {
     const respond = typeof ack === "function" ? ack : () => {};
     if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
@@ -444,16 +542,20 @@ io.on("connection", (socket) => {
     const member = room?.members.get(socket.id);
     if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
 
-    const text = String(payload.text || "").trim().slice(0, 1000);
+    const text = String(payload.text || "").trim().slice(0, 1500);
     if (!text) return respond({ ok: false, error: "Message khali hai." });
 
     const message = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       type: "text",
       senderId: member.id,
+      senderDeviceId: member.deviceId,
       senderName: member.name,
       senderColor: member.color,
       text,
+      replyTo: sanitizeReply(payload.replyTo),
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
@@ -462,6 +564,7 @@ io.on("connection", (socket) => {
     respond({ ok: true, id: message.id });
   });
 
+  // Group media (photo / video / voice note audio)
   socket.on("chat:send-media", (payload = {}, ack) => {
     const respond = typeof ack === "function" ? ack : () => {};
     if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
@@ -471,7 +574,12 @@ io.on("connection", (socket) => {
     if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
 
     const url = String(payload.url || "");
-    const mediaType = payload.mediaType === "video" ? "video" : "image";
+    const mediaType =
+      payload.mediaType === "video"
+        ? "video"
+        : payload.mediaType === "audio"
+        ? "audio"
+        : "image";
     const caption = String(payload.caption || "").trim().slice(0, 300);
 
     if (!/^\/uploads\/[a-zA-Z0-9._-]+$/.test(url)) {
@@ -485,8 +593,12 @@ io.on("connection", (socket) => {
       url,
       caption,
       senderId: member.id,
+      senderDeviceId: member.deviceId,
       senderName: member.name,
       senderColor: member.color,
+      replyTo: sanitizeReply(payload.replyTo),
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
@@ -495,6 +607,73 @@ io.on("connection", (socket) => {
     respond({ ok: true, id: message.id });
   });
 
+  // Group Poll
+  socket.on("chat:create-poll", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false, error: "Session expire ho gaya." });
+
+    const question = String(payload.question || "").trim().slice(0, 200);
+    const rawOptions = Array.isArray(payload.options) ? payload.options : [];
+    const options = rawOptions
+      .map((o) => String(o || "").trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 6)
+      .map((text, idx) => ({ id: `opt-${idx}`, text, votes: [] }));
+
+    if (!question || options.length < 2) {
+      return respond({ ok: false, error: "Sawal aur kam se kam 2 options daalein." });
+    }
+
+    const message = {
+      id: `poll-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "poll",
+      senderId: member.id,
+      senderDeviceId: member.deviceId,
+      senderName: member.name,
+      senderColor: member.color,
+      question,
+      options,
+      reactions: {},
+      timestamp: Date.now(),
+    };
+
+    pushMessage(room, message);
+    io.to(currentRoomCode).emit("chat:message", message);
+    respond({ ok: true, id: message.id });
+  });
+
+  socket.on("chat:vote-poll", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    const msg = room.messages.find((m) => m.id === payload.msgId && m.type === "poll");
+    if (!msg) return respond({ ok: false });
+
+    const optId = String(payload.optionId || "");
+    let found = false;
+    for (const opt of msg.options) {
+      opt.votes = (opt.votes || []).filter((id) => id !== member.deviceId);
+      if (opt.id === optId) {
+        opt.votes.push(member.deviceId);
+        found = true;
+      }
+    }
+    if (!found) return respond({ ok: false });
+
+    scheduleSave();
+    io.to(currentRoomCode).emit("chat:message-updated", { peerDeviceId: null, message: msg });
+    respond({ ok: true });
+  });
+
+  // Group location pin
   socket.on("chat:share-location-pin", (payload = {}, ack) => {
     const respond = typeof ack === "function" ? ack : () => {};
     if (!currentRoomCode) return respond({ ok: false, error: "Pehle room join karein." });
@@ -517,18 +696,192 @@ io.on("connection", (socket) => {
       id: `loc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       type: "location",
       senderId: member.id,
+      senderDeviceId: member.deviceId,
       senderName: member.name,
       senderColor: member.color,
       lat,
       lng,
       accuracy,
       text: "Apni current location share ki",
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
     pushMessage(room, message);
     io.to(currentRoomCode).emit("chat:message", message);
     respond({ ok: true });
+  });
+
+  // Reactions (Group & DM)
+  socket.on("chat:react", (payload = {}) => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return;
+
+    const emoji = String(payload.emoji || "").slice(0, 8);
+    if (!emoji) return;
+    const peerDeviceId = payload.peerDeviceId ? sanitizeDeviceId(payload.peerDeviceId) : null;
+    const { msg } = findMessage(room, payload.msgId, peerDeviceId, member.deviceId);
+    if (!msg || msg.deleted || msg.type === "system") return;
+
+    msg.reactions = msg.reactions || {};
+    const list = Array.isArray(msg.reactions[emoji]) ? msg.reactions[emoji] : [];
+    const idx = list.indexOf(member.deviceId);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(member.deviceId);
+
+    if (list.length === 0) delete msg.reactions[emoji];
+    else msg.reactions[emoji] = list;
+
+    scheduleSave();
+    if (peerDeviceId) {
+      emitToDmParticipants(room, member, peerDeviceId, "chat:message-updated", {
+        peerDeviceId,
+        message: msg,
+      });
+    } else {
+      io.to(currentRoomCode).emit("chat:message-updated", { peerDeviceId: null, message: msg });
+    }
+  });
+
+  // Edit message (sender only, Group & DM)
+  socket.on("chat:edit", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    const newText = String(payload.text || "").trim().slice(0, 1500);
+    if (!newText) return respond({ ok: false, error: "Message khali hai." });
+    const peerDeviceId = payload.peerDeviceId ? sanitizeDeviceId(payload.peerDeviceId) : null;
+    const { msg } = findMessage(room, payload.msgId, peerDeviceId, member.deviceId);
+    if (!msg || msg.deleted || msg.type !== "text") return respond({ ok: false });
+    if (msg.senderDeviceId !== member.deviceId) return respond({ ok: false, error: "Sirf apna msg edit karein." });
+
+    msg.text = newText;
+    msg.edited = true;
+    scheduleSave();
+    if (peerDeviceId) {
+      emitToDmParticipants(room, member, peerDeviceId, "chat:message-updated", {
+        peerDeviceId,
+        message: msg,
+      });
+    } else {
+      io.to(currentRoomCode).emit("chat:message-updated", { peerDeviceId: null, message: msg });
+    }
+    respond({ ok: true });
+  });
+
+  // Delete message for everyone (sender only, Group & DM)
+  socket.on("chat:delete", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    const peerDeviceId = payload.peerDeviceId ? sanitizeDeviceId(payload.peerDeviceId) : null;
+    const { msg } = findMessage(room, payload.msgId, peerDeviceId, member.deviceId);
+    if (!msg || msg.type === "system") return respond({ ok: false });
+    if (msg.senderDeviceId !== member.deviceId) return respond({ ok: false, error: "Sirf apna msg delete karein." });
+
+    msg.deleted = true;
+    msg.text = "Yeh message delete kar diya gaya";
+    msg.url = null;
+    msg.caption = "";
+    msg.reactions = {};
+    if (room.pinnedMessage && room.pinnedMessage.id === msg.id) {
+      room.pinnedMessage = null;
+      io.to(currentRoomCode).emit("room:pinned", null);
+    }
+    scheduleSave();
+    if (peerDeviceId) {
+      emitToDmParticipants(room, member, peerDeviceId, "chat:message-updated", {
+        peerDeviceId,
+        message: msg,
+      });
+    } else {
+      io.to(currentRoomCode).emit("chat:message-updated", { peerDeviceId: null, message: msg });
+    }
+    respond({ ok: true });
+  });
+
+  // Pin / Unpin message in Group
+  socket.on("chat:pin", (payload = {}) => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return;
+
+    if (!payload.msgId) {
+      room.pinnedMessage = null;
+    } else {
+      const msg = room.messages.find((m) => m.id === payload.msgId && !m.deleted);
+      if (!msg) return;
+      room.pinnedMessage = {
+        id: msg.id,
+        senderName: msg.senderName,
+        text:
+          msg.type === "media"
+            ? msg.mediaType === "video"
+              ? "Video"
+              : msg.mediaType === "audio"
+              ? "Voice note"
+              : "Photo"
+            : msg.type === "poll"
+            ? `Poll: ${msg.question}`
+            : msg.type === "location"
+            ? "Location pin"
+            : msg.text.slice(0, 120),
+      };
+    }
+    scheduleSave();
+    io.to(currentRoomCode).emit("room:pinned", room.pinnedMessage);
+  });
+
+  // Read receipt (blue tick)
+  socket.on("chat:mark-read", (payload = {}) => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return;
+
+    const peerDeviceId = payload.peerDeviceId ? sanitizeDeviceId(payload.peerDeviceId) : null;
+    const list = peerDeviceId
+      ? room.dmMessages.get(getDmKey(member.deviceId, peerDeviceId)) || []
+      : room.messages;
+
+    let changed = false;
+    const updatedIds = [];
+    for (let i = list.length - 1; i >= Math.max(0, list.length - 40); i--) {
+      const m = list[i];
+      if (!m || m.type === "system" || m.senderDeviceId === member.deviceId) continue;
+      m.readBy = Array.isArray(m.readBy) ? m.readBy : [];
+      if (!m.readBy.includes(member.deviceId)) {
+        m.readBy.push(member.deviceId);
+        updatedIds.push(m.id);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      scheduleSave();
+      if (peerDeviceId) {
+        emitToDmParticipants(room, member, peerDeviceId, "chat:read-receipt", {
+          peerDeviceId: member.deviceId,
+          msgIds: updatedIds,
+        });
+      } else {
+        io.to(currentRoomCode).emit("chat:read-receipt", {
+          peerDeviceId: null,
+          readerId: member.deviceId,
+          msgIds: updatedIds,
+        });
+      }
+    }
   });
 
   // ===== 1-ON-1 PRIVATE CHAT (WhatsApp style DM) =====
@@ -563,7 +916,7 @@ io.on("connection", (socket) => {
       return respond({ ok: false, error: "Invalid friend." });
     }
 
-    const text = String(payload.text || "").trim().slice(0, 1000);
+    const text = String(payload.text || "").trim().slice(0, 1500);
     if (!text) return respond({ ok: false, error: "Message khali hai." });
 
     const key = getDmKey(member.deviceId, targetDeviceId);
@@ -577,15 +930,14 @@ io.on("connection", (socket) => {
       senderColor: member.color,
       recipientDeviceId: targetDeviceId,
       text,
+      replyTo: sanitizeReply(payload.replyTo),
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
     pushDmMessage(room, key, message);
-    socket.emit("dm:message", message);
-    const targetMember = findMemberByDeviceId(room, targetDeviceId);
-    if (targetMember && targetMember.id !== socket.id) {
-      io.to(targetMember.id).emit("dm:message", message);
-    }
+    emitToDmParticipants(room, member, targetDeviceId, "dm:message", message);
     respond({ ok: true, id: message.id });
   });
 
@@ -599,7 +951,12 @@ io.on("connection", (socket) => {
 
     const targetDeviceId = sanitizeDeviceId(payload.peerDeviceId);
     const url = String(payload.url || "");
-    const mediaType = payload.mediaType === "video" ? "video" : "image";
+    const mediaType =
+      payload.mediaType === "video"
+        ? "video"
+        : payload.mediaType === "audio"
+        ? "audio"
+        : "image";
     const caption = String(payload.caption || "").trim().slice(0, 300);
 
     if (!targetDeviceId || targetDeviceId === member.deviceId) {
@@ -622,15 +979,14 @@ io.on("connection", (socket) => {
       senderName: member.name,
       senderColor: member.color,
       recipientDeviceId: targetDeviceId,
+      replyTo: sanitizeReply(payload.replyTo),
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
     pushDmMessage(room, key, message);
-    socket.emit("dm:message", message);
-    const targetMember = findMemberByDeviceId(room, targetDeviceId);
-    if (targetMember && targetMember.id !== socket.id) {
-      io.to(targetMember.id).emit("dm:message", message);
-    }
+    emitToDmParticipants(room, member, targetDeviceId, "dm:message", message);
     respond({ ok: true, id: message.id });
   });
 
@@ -670,15 +1026,13 @@ io.on("connection", (socket) => {
       lng,
       accuracy,
       text: "Apni current location share ki",
+      reactions: {},
+      readBy: [member.deviceId],
       timestamp: Date.now(),
     };
 
     pushDmMessage(room, key, message);
-    socket.emit("dm:message", message);
-    const targetMember = findMemberByDeviceId(room, targetDeviceId);
-    if (targetMember && targetMember.id !== socket.id) {
-      io.to(targetMember.id).emit("dm:message", message);
-    }
+    emitToDmParticipants(room, member, targetDeviceId, "dm:message", message);
     respond({ ok: true });
   });
 
@@ -695,6 +1049,96 @@ io.on("connection", (socket) => {
     });
   });
 
+  // Battery update
+  socket.on("member:battery", (payload = {}) => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return;
+    const level = Number(payload.level);
+    if (!Number.isFinite(level) || level < 0 || level > 100) return;
+    member.battery = Math.round(level);
+    emitMembers(currentRoomCode, room);
+  });
+
+  // Meetup Spot on Map
+  socket.on("meetup:set", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    if (payload.clear) {
+      room.meetupSpot = null;
+      scheduleSave();
+      io.to(currentRoomCode).emit("meetup:updated", null);
+      return respond({ ok: true });
+    }
+
+    const lat = Number(payload.lat);
+    const lng = Number(payload.lng);
+    const title = String(payload.title || "Meetup Spot").trim().slice(0, 60);
+    if (!isValidCoords(lat, lng)) return respond({ ok: false, error: "Invalid coordinates." });
+
+    room.meetupSpot = {
+      lat,
+      lng,
+      title: title || "Meetup Spot",
+      setBy: member.name,
+      updatedAt: Date.now(),
+    };
+    scheduleSave();
+    io.to(currentRoomCode).emit("meetup:updated", room.meetupSpot);
+
+    const notice = {
+      id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      type: "system",
+      text: `📍 ${member.name} ne Meetup Spot set kiya: ${room.meetupSpot.title}`,
+      timestamp: Date.now(),
+    };
+    pushMessage(room, notice);
+    io.to(currentRoomCode).emit("chat:message", notice);
+    respond({ ok: true });
+  });
+
+  // Split Bill / Trip Expense Tracker
+  socket.on("expense:add", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    const title = String(payload.title || "").trim().slice(0, 60);
+    const amount = Number(payload.amount);
+    if (!title || !Number.isFinite(amount) || amount <= 0 || amount > 10000000) {
+      return respond({ ok: false, error: "Sahi naam aur amount daalein." });
+    }
+
+    room.expenses.push({
+      id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      amount: Math.round(amount * 100) / 100,
+      paidBy: member.name,
+      paidByDeviceId: member.deviceId,
+      timestamp: Date.now(),
+    });
+    scheduleSave();
+    io.to(currentRoomCode).emit("expenses:updated", room.expenses);
+    respond({ ok: true });
+  });
+
+  socket.on("expense:delete", (payload = {}) => {
+    if (!currentRoomCode) return;
+    const room = rooms.get(currentRoomCode);
+    if (!room) return;
+    room.expenses = (room.expenses || []).filter((e) => e.id !== payload.id);
+    scheduleSave();
+    io.to(currentRoomCode).emit("expenses:updated", room.expenses);
+  });
+
+  // Live Location Updates (with speed)
   socket.on("location:update", (payload = {}) => {
     if (!currentRoomCode) return;
     const room = rooms.get(currentRoomCode);
@@ -708,20 +1152,14 @@ io.on("connection", (socket) => {
     const accuracy = Number.isFinite(Number(payload.accuracy))
       ? Math.round(Number(payload.accuracy))
       : null;
+    const speed =
+      typeof payload.speed === "number" && Number.isFinite(payload.speed) && payload.speed >= 0
+        ? Math.round(payload.speed * 3.6) // m/s -> km/h
+        : null;
 
     const wasSharing = Boolean(member.location);
-    member.location = {
-      lat,
-      lng,
-      accuracy,
-      updatedAt: Date.now(),
-    };
-
-    io.to(currentRoomCode).emit("room:members", {
-      roomCode: currentRoomCode,
-      maxSize: MAX_ROOM_SIZE,
-      members: serializeMembers(room),
-    });
+    member.location = { lat, lng, accuracy, speed, updatedAt: Date.now() };
+    emitMembers(currentRoomCode, room);
 
     if (!wasSharing) {
       const notice = {
@@ -742,11 +1180,7 @@ io.on("connection", (socket) => {
     if (!room || !member || !member.location) return;
 
     member.location = null;
-    io.to(currentRoomCode).emit("room:members", {
-      roomCode: currentRoomCode,
-      maxSize: MAX_ROOM_SIZE,
-      members: serializeMembers(room),
-    });
+    emitMembers(currentRoomCode, room);
 
     const notice = {
       id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -803,19 +1237,10 @@ io.on("connection", (socket) => {
 
     io.to(currentRoomCode).emit("call:state", serializeCall(room));
     socket.to(currentRoomCode).emit("call:peer-joined", {
-      peer: {
-        id: member.id,
-        name: member.name,
-        color: member.color,
-        mode,
-      },
+      peer: { id: member.id, name: member.name, color: member.color, mode },
     });
 
-    respond({
-      ok: true,
-      peers: existingPeers,
-      call: serializeCall(room),
-    });
+    respond({ ok: true, peers: existingPeers, call: serializeCall(room) });
   });
 
   socket.on("call:signal", (payload = {}) => {
@@ -842,8 +1267,7 @@ io.on("connection", (socket) => {
 
   socket.on("call:leave", () => {
     if (!currentRoomCode) return;
-    const room = rooms.get(currentRoomCode);
-    leaveCall(room, currentRoomCode);
+    leaveCall(rooms.get(currentRoomCode), currentRoomCode);
   });
 
   function leaveCurrentRoom(isExplicitLeave = false) {
@@ -860,10 +1284,16 @@ io.on("connection", (socket) => {
     leaveCall(room, code);
     room.members.delete(socket.id);
 
+    const known = room.knownMembers.get(member.deviceId) || {
+      name: member.name,
+      color: member.color,
+      joinedAt: member.joinedAt,
+    };
+    known.lastSeen = Date.now();
+    room.knownMembers.set(member.deviceId, known);
+
     if (isExplicitLeave) {
-      if (member.deviceId) {
-        room.joinedDeviceIds.delete(member.deviceId);
-      }
+      room.joinedDeviceIds.delete(member.deviceId);
       const leaveNotice = {
         id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         type: "system",
@@ -872,31 +1302,22 @@ io.on("connection", (socket) => {
       };
       pushMessage(room, leaveNotice);
       io.to(code).emit("chat:message", leaveNotice);
+    } else {
+      scheduleSave();
     }
 
     io.to(code).emit("chat:typing", { id: member.id, name: member.name, isTyping: false });
-    io.to(code).emit("room:members", {
-      roomCode: code,
-      maxSize: MAX_ROOM_SIZE,
-      members: serializeMembers(room),
-    });
-
-    cleanupRoomIfEmpty(code);
+    emitMembers(code, room);
   }
 
-  socket.on("room:leave", () => {
-    leaveCurrentRoom(true);
-  });
-
-  socket.on("disconnect", () => {
-    leaveCurrentRoom(false);
-  });
+  socket.on("room:leave", () => leaveCurrentRoom(true));
+  socket.on("disconnect", () => leaveCurrentRoom(false));
 });
 
 loadPersistedRooms();
-setInterval(() => {
-  pruneAllRooms();
-}, 30 * 60 * 1000).unref();
+if (RETENTION_MS > 0) {
+  setInterval(() => pruneAllRooms(), 60 * 60 * 1000).unref();
+}
 
 process.on("SIGTERM", () => {
   savePersistedRoomsNow();
@@ -908,5 +1329,5 @@ process.on("SIGINT", () => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`YaariMap server running on http://localhost:${PORT}`);
+  console.log(`Rathore / YaariMap server running on http://localhost:${PORT}`);
 });

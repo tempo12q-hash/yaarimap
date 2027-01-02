@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <title>YaariMap — Friends Chat & Live Location</title>
+  <title>Rathore — YaariMap Chat & Live Location</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/jpeg" href="/icons/logo.jpg" />
   <link rel="apple-touch-icon" href="/icons/logo.jpg" />
@@ -16,14 +16,26 @@
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+  <!-- APP LOCK OVERLAY -->
+  <div id="lock-screen" class="lock-screen" hidden>
+    <div class="lock-card">
+      <img src="/icons/logo.jpg" alt="Rathore logo" class="brand-logo" />
+      <h2>App Locked</h2>
+      <p class="subtitle">Apna 4-digit PIN daalein</p>
+      <input id="lock-pin-input" type="password" inputmode="numeric" maxlength="4" placeholder="••••" class="pin-input" />
+      <p id="lock-error" class="error-text" hidden></p>
+      <button type="button" id="lock-unlock-btn" class="btn btn-primary btn-block">Unlock</button>
+    </div>
+  </div>
+
   <!-- JOIN SCREEN -->
   <section id="join-screen" class="screen join-screen">
     <div class="join-card">
       <div class="brand">
         <img src="/icons/logo.jpg" alt="Rathore - YaariMap logo" class="brand-logo" />
         <div>
-          <h1>YaariMap</h1>
-          <p class="subtitle">20 friends tak group chat, private DM, calls & live location</p>
+          <h1>Rathore</h1>
+          <p class="subtitle">Group chat, private DMs, calls & live location</p>
         </div>
       </div>
 
@@ -39,7 +51,7 @@
             <input id="room-input" type="text" maxlength="16" placeholder="Jaise: GANG2026" required />
             <button type="button" id="generate-code-btn" class="btn btn-secondary">Naya</button>
           </div>
-          <small class="hint">Same code daalne wale sabhi friends ek group mein judenge.</small>
+          <small class="hint">Same code daalne wale sabhi friends ek group mein judenge (max 20).</small>
         </label>
 
         <div class="field">
@@ -55,7 +67,7 @@
       </form>
 
       <div class="privacy-note">
-        🔒 <strong>Auto-login & Privacy:</strong> Ek baar join karne ke baad dobara join button nahi aayega. Live location default <strong>OFF</strong> rehti hai.
+        🔒 <strong>Auto-login & Safe Chats:</strong> Ek baar join karne ke baad dobara join button nahi aayega. Chats jab tak delete na karo safe rahengi.
       </div>
     </div>
   </section>
@@ -70,7 +82,7 @@
           <div class="header-room">
             <span id="header-room-code">ROOM</span>
             <button type="button" id="copy-invite-btn" class="icon-btn" title="Copy Invite Link" aria-label="Copy invite link">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             </button>
           </div>
           <div class="header-meta">
@@ -82,53 +94,99 @@
 
       <div class="header-right">
         <button type="button" id="audio-call-btn" class="icon-btn call-btn" title="Audio Call" aria-label="Start audio call">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
         </button>
         <button type="button" id="video-call-btn" class="icon-btn call-btn" title="Video Call" aria-label="Start video call">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
         </button>
         <button type="button" id="location-toggle-btn" class="loc-toggle" aria-pressed="false">
           <span class="loc-dot"></span>
           <span id="location-toggle-label">Loc OFF</span>
         </button>
         <button type="button" id="leave-room-btn" class="icon-btn danger" title="Leave Room" aria-label="Leave room">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         </button>
       </div>
     </header>
 
     <!-- Active Call Banner -->
     <div id="active-call-banner" class="active-call-banner" hidden>
-      <span id="active-call-text">Call chal rahi hai</span>
-      <button type="button" id="join-active-call-btn" class="btn btn-primary btn-sm">Join</button>
+      <span id="active-call-text">📞 Call chal rahi hai</span>
+      <div class="banner-actions">
+        <button type="button" id="decline-call-btn" class="btn btn-secondary btn-sm">Ignore</button>
+        <button type="button" id="join-active-call-btn" class="btn btn-primary btn-sm">Accept</button>
+      </div>
     </div>
 
     <!-- Main Tab Panels -->
     <main class="tab-content">
-      <!-- CHAT TAB -->
-      <div id="tab-chat" class="tab-panel active">
-        <div id="dm-bar" class="dm-bar" hidden>
-          <button type="button" id="dm-back-btn" class="dm-back-btn">← Group</button>
-          <div class="dm-bar-info">
-            <span id="dm-bar-avatar" class="dm-bar-avatar">A</span>
-            <span id="dm-bar-name">Private Chat</span>
-            <span class="dm-badge-pill">Private</span>
+      <!-- CHATS LIST TAB (WhatsApp style home page) -->
+      <div id="tab-chats" class="tab-panel active">
+        <div class="chats-search-bar">
+          <input id="chats-search-input" type="search" placeholder="🔍 Group ya friend search karein..." />
+        </div>
+        <div id="chats-list" class="chats-list"></div>
+      </div>
+
+      <!-- CONVERSATION PANEL (Group or 1-on-1 DM) -->
+      <div id="tab-chat" class="tab-panel">
+        <div class="conv-bar">
+          <button type="button" id="conv-back-btn" class="dm-back-btn">← Chats</button>
+          <div class="conv-bar-info">
+            <span id="conv-bar-avatar" class="dm-bar-avatar">G</span>
+            <div class="conv-bar-text">
+              <div id="conv-bar-name" class="conv-bar-name">Group Chat</div>
+              <div id="conv-bar-sub" class="conv-bar-sub">Online</div>
+            </div>
+          </div>
+          <div class="conv-bar-actions">
+            <button type="button" id="chat-search-toggle-btn" class="icon-btn" title="Search Chat">🔍</button>
+            <button type="button" id="open-gallery-btn" class="icon-btn" title="Shared Media">🖼️</button>
+            <button type="button" id="open-starred-btn" class="icon-btn" title="Starred Messages">⭐</button>
+            <button type="button" id="open-poll-btn" class="icon-btn" title="Create Poll">📊</button>
           </div>
         </div>
+
+        <!-- Inline Chat Search -->
+        <div id="chat-search-bar" class="chat-search-bar" hidden>
+          <input id="chat-search-input" type="search" placeholder="Message search karein..." />
+          <button type="button" id="chat-search-close-btn" class="btn btn-secondary btn-sm">✕</button>
+        </div>
+
+        <!-- Pinned Message Banner -->
+        <div id="pinned-banner" class="pinned-banner" hidden>
+          <div id="pinned-text" class="pinned-text">📌 Pinned message</div>
+          <button type="button" id="unpin-btn" class="icon-btn" title="Unpin">✕</button>
+        </div>
+
         <div id="messages-container" class="messages-container"></div>
         <div id="typing-indicator" class="typing-indicator" hidden></div>
 
+        <!-- Reply Preview Bar -->
+        <div id="reply-bar" class="reply-bar" hidden>
+          <div class="reply-bar-text">
+            <strong id="reply-bar-sender">Friend</strong>: <span id="reply-bar-preview"></span>
+          </div>
+          <button type="button" id="reply-cancel-btn" class="icon-btn">✕</button>
+        </div>
+
+        <!-- Composer -->
         <form id="chat-form" class="chat-composer" autocomplete="off">
           <input type="file" id="media-input" accept="image/*,video/*" hidden />
-          <button type="button" id="attach-media-btn" class="composer-icon-btn" title="Photo ya Video bhejein" aria-label="Send photo or video">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <input type="file" id="camera-input" accept="image/*" capture="environment" hidden />
+          <button type="button" id="attach-media-btn" class="composer-icon-btn" title="Photo/Video Gallery">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           </button>
-          <button type="button" id="send-pin-btn" class="composer-icon-btn" title="Send current location pin" aria-label="Send current location pin">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          <button type="button" id="camera-capture-btn" class="composer-icon-btn" title="Camera Photo">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
           </button>
-          <input id="chat-input" type="text" maxlength="1000" placeholder="Message likhein..." />
+          <button type="button" id="send-pin-btn" class="composer-icon-btn" title="Send Location Pin">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          </button>
+          <input id="chat-input" type="text" maxlength="1500" placeholder="Message likhein..." />
+          <button type="button" id="voice-record-btn" class="composer-icon-btn mic-btn" title="Voice Note">🎤</button>
           <button type="submit" class="send-btn" aria-label="Send message">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
           </button>
         </form>
       </div>
@@ -137,7 +195,16 @@
       <div id="tab-map" class="tab-panel">
         <div class="map-toolbar">
           <div id="map-friends-strip" class="friends-strip"></div>
-          <button type="button" id="fit-all-btn" class="btn btn-secondary btn-sm">Sabko Dekho</button>
+          <button type="button" id="map-style-btn" class="btn btn-secondary btn-sm">🛰️ Sat</button>
+          <button type="button" id="meetup-btn" class="btn btn-secondary btn-sm">📍 Meetup</button>
+          <button type="button" id="fit-all-btn" class="btn btn-secondary btn-sm">All</button>
+        </div>
+        <div class="map-timer-bar">
+          <span>Location Timer:</span>
+          <button type="button" class="timer-chip" data-mins="15">15m</button>
+          <button type="button" class="timer-chip" data-mins="60">1h</button>
+          <button type="button" class="timer-chip" data-mins="480">8h</button>
+          <button type="button" class="timer-chip active" data-mins="0">Always</button>
         </div>
         <div id="map-wrapper" class="map-wrapper">
           <div id="map"></div>
@@ -148,15 +215,21 @@
         </div>
       </div>
 
-      <!-- FRIENDS TAB -->
+      <!-- FRIENDS & TOOLS TAB -->
       <div id="tab-friends" class="tab-panel">
         <div class="friends-panel">
           <div class="invite-card">
             <div>
               <div class="invite-title">Friends ko invite karein</div>
-              <div class="invite-sub">Room code share karein ya seedhe link bhejein (max 20 friends).</div>
+              <div class="invite-sub">Room code share karein ya link bhejein (max 20).</div>
             </div>
             <button type="button" id="friends-invite-btn" class="btn btn-primary btn-sm">Link Copy</button>
+          </div>
+
+          <div class="tools-row">
+            <button type="button" id="open-expenses-btn" class="btn btn-secondary btn-sm">💰 Split Bill</button>
+            <button type="button" id="toggle-sound-btn" class="btn btn-secondary btn-sm">🔔 Sound: ON</button>
+            <button type="button" id="set-pin-btn" class="btn btn-secondary btn-sm">🔒 App Lock</button>
           </div>
 
           <button type="button" id="install-pwa-btn" class="btn btn-secondary btn-block install-btn" hidden>
@@ -171,23 +244,90 @@
 
     <!-- Bottom Navigation -->
     <nav class="bottom-nav" aria-label="Primary">
-      <button type="button" class="nav-btn active" data-tab="chat">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <span>Chat</span>
+      <button type="button" class="nav-btn active" data-tab="chats">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span id="chats-unread-badge" class="nav-unread-badge" hidden>0</span>
+        </span>
+        <span>Chats</span>
       </button>
       <button type="button" class="nav-btn" data-tab="map">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
         <span>Map</span>
       </button>
       <button type="button" class="nav-btn" data-tab="friends">
-        <span class="nav-icon-wrap">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          <span id="friends-unread-badge" class="nav-unread-badge" hidden>0</span>
-        </span>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
         <span>Friends</span>
       </button>
     </nav>
   </section>
+
+  <!-- MESSAGE ACTION SHEET -->
+  <div id="msg-action-sheet" class="modal-backdrop" hidden>
+    <div class="sheet-card">
+      <div class="reaction-row">
+        <button type="button" class="react-emoji" data-emoji="👍">👍</button>
+        <button type="button" class="react-emoji" data-emoji="❤️">❤️</button>
+        <button type="button" class="react-emoji" data-emoji="😂">😂</button>
+        <button type="button" class="react-emoji" data-emoji="🔥">🔥</button>
+        <button type="button" class="react-emoji" data-emoji="😮">😮</button>
+        <button type="button" class="react-emoji" data-emoji="🙏">🙏</button>
+      </div>
+      <div class="sheet-actions">
+        <button type="button" id="act-reply" class="sheet-btn">↩️ Reply</button>
+        <button type="button" id="act-star" class="sheet-btn">⭐ Star</button>
+        <button type="button" id="act-pin" class="sheet-btn">📌 Pin</button>
+        <button type="button" id="act-copy" class="sheet-btn">📋 Copy</button>
+        <button type="button" id="act-edit" class="sheet-btn">✏️ Edit</button>
+        <button type="button" id="act-delete" class="sheet-btn danger-text">🗑️ Delete</button>
+      </div>
+      <button type="button" id="act-cancel" class="btn btn-secondary btn-block">Cancel</button>
+    </div>
+  </div>
+
+  <!-- POLL MODAL -->
+  <div id="poll-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h3>📊 Naya Poll Banao</h3>
+      <input id="poll-question" type="text" maxlength="200" placeholder="Sawal (jaise: Kahan milna hai?)" class="modal-input" />
+      <input id="poll-opt-1" type="text" maxlength="80" placeholder="Option 1" class="modal-input" />
+      <input id="poll-opt-2" type="text" maxlength="80" placeholder="Option 2" class="modal-input" />
+      <input id="poll-opt-3" type="text" maxlength="80" placeholder="Option 3 (optional)" class="modal-input" />
+      <input id="poll-opt-4" type="text" maxlength="80" placeholder="Option 4 (optional)" class="modal-input" />
+      <div class="modal-actions">
+        <button type="button" id="poll-cancel-btn" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="poll-submit-btn" class="btn btn-primary">Poll Bhejo</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MEDIA GALLERY / STARRED MODAL -->
+  <div id="info-modal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-tall">
+      <div class="modal-header-row">
+        <h3 id="info-modal-title">Shared Media</h3>
+        <button type="button" id="info-modal-close" class="icon-btn">✕</button>
+      </div>
+      <div id="info-modal-body" class="info-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- SPLIT BILL / EXPENSES MODAL -->
+  <div id="expense-modal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-tall">
+      <div class="modal-header-row">
+        <h3>💰 Split Bill / Kharcha</h3>
+        <button type="button" id="expense-close-btn" class="icon-btn">✕</button>
+      </div>
+      <form id="expense-form" class="expense-form" autocomplete="off">
+        <input id="expense-title" type="text" maxlength="60" placeholder="Jaise: Chai / Petrol" required />
+        <input id="expense-amount" type="number" min="1" step="0.01" placeholder="₹ Amount" required />
+        <button type="submit" class="btn btn-primary btn-sm">Add</button>
+      </form>
+      <div id="expense-summary" class="expense-summary"></div>
+      <div id="expense-list" class="expense-list"></div>
+    </div>
+  </div>
 
   <!-- AUDIO / VIDEO CALL OVERLAY -->
   <div id="call-overlay" class="call-overlay" hidden>
@@ -206,6 +346,10 @@
       <button type="button" id="toggle-cam-btn" class="call-ctrl-btn" aria-label="Turn camera on or off">
         📷
         <span id="cam-label">Cam OFF</span>
+      </button>
+      <button type="button" id="flip-cam-btn" class="call-ctrl-btn" aria-label="Flip camera">
+        🔄
+        <span>Flip</span>
       </button>
       <button type="button" id="end-call-btn" class="call-ctrl-btn end" aria-label="End call">
         ✖

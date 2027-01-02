@@ -12,6 +12,18 @@ const io = new Server(server);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_GROUP_SIZE = Number(process.env.MAX_ROOM_SIZE) || 20;
 const MAX_HISTORY = 5000;
+// Owner-only user directory access (comma-separated 10-digit numbers or OWNER_KEY)
+const OWNER_PHONES = new Set(
+  String(process.env.OWNER_PHONE || "")
+    .split(",")
+    .map((p) => p.replace(/\D/g, "").slice(-10))
+    .filter((p) => p.length === 10)
+);
+const OWNER_KEY = String(process.env.OWNER_KEY || "").trim();
+
+function isOwnerPhone(phone) {
+  return Boolean(phone && OWNER_PHONES.has(sanitizePhone(phone)));
+}
 // 0 = Keep forever until deleted
 const RETENTION_DAYS =
   process.env.CHAT_RETENTION_DAYS !== undefined
@@ -47,17 +59,16 @@ app.get("/health", (_req, res) => {
   });
 });
 
-// Public app stats: total registered users & phone numbers list
-app.get("/api/users", (_req, res) => {
-  const list = Array.from(users.values())
-    .map((u) => {
-      const pub = serializeUserPublic(u.phone);
-      return {
-        ...pub,
-        joinedAt: u.joinedAt || null,
-      };
-    })
-    .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || (b.lastSeen || 0) - (a.lastSeen || 0));
+// Owner-only stats endpoint (requires ?key=<OWNER_KEY> or ?phone=<OWNER_PHONE> matching env config)
+app.get("/api/users", (req, res) => {
+  const key = String(req.query.key || "").trim();
+  const phone = sanitizePhone(req.query.phone);
+  const allowedByKey = Boolean(OWNER_KEY && key && key === OWNER_KEY);
+  const allowedByPhone = Boolean(OWNER_PHONES.size > 0 && isOwnerPhone(phone));
+  if (!allowedByKey && !allowedByPhone) {
+    return res.status(403).json({ ok: false, error: "Owner access only." });
+  }
+  const list = serializeAllUsers();
   res.json({ ok: true, count: list.length, users: list });
 });
 
@@ -656,7 +667,12 @@ io.on("connection", (socket) => {
 
     scheduleSave();
     notifyPresenceUpdate(phone);
-    io.emit("users:updated", { count: users.size, users: serializeAllUsers() });
+
+    // Notify ONLY owner sockets about updated total users list
+    const allUsersSnapshot = OWNER_PHONES.size > 0 ? serializeAllUsers() : [];
+    for (const op of OWNER_PHONES) {
+      emitToPhone(op, "users:updated", { count: users.size, users: allUsersSnapshot });
+    }
 
     // Find any active call relevant to this user
     let relevantCall = null;
@@ -667,24 +683,30 @@ io.on("connection", (socket) => {
       }
     }
 
+    const isOwner = isOwnerPhone(phone);
     respond({
       ok: true,
       selfId: socket.id,
-      self: { phone: user.phone, name: user.name, color: user.color },
+      self: { phone: user.phone, name: user.name, color: user.color, isOwner },
       contacts: serializeContactsFor(phone),
-      allUsers: serializeAllUsers(),
+      allUsers: isOwner ? allUsersSnapshot : [],
       groups: serializeGroupsFor(phone),
       dmSummaries: serializeDmSummariesFor(phone),
       meetupSpot: globalMeetupSpot,
       expenses: globalExpenses,
       activeCall: relevantCall,
-      totalRegisteredUsers: users.size,
+      totalRegisteredUsers: isOwner ? users.size : 0,
     });
   });
 
-  // Fetch all registered app users (count + name + phone + online status)
+  // Owner-only: Fetch all registered app users (count + name + phone + online status)
   socket.on("users:list", (_payload, ack) => {
     const respond = typeof ack === "function" ? ack : () => {};
+    const me = requireUser(respond);
+    if (!me) return;
+    if (!isOwnerPhone(me.phone)) {
+      return respond({ ok: false, error: "Sirf owner dekh sakta hai.", count: 0, users: [] });
+    }
     respond({ ok: true, count: users.size, users: serializeAllUsers() });
   });
 

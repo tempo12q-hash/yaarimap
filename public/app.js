@@ -165,6 +165,7 @@
     setPinBtn: $("set-pin-btn"),
     installPwaBtn: $("install-pwa-btn"),
     friendsList: $("friends-list"),
+    ownerUsersSection: $("owner-users-section"),
     allUsersCountBadge: $("all-users-count-badge"),
     allUsersList: $("all-users-list"),
     navBtns: Array.from(document.querySelectorAll(".nav-btn")),
@@ -591,12 +592,14 @@
     } else if (tabName === "friends") {
       renderContactsTab();
       renderAllUsersSection();
-      socket.emit("users:list", {}, (res) => {
-        if (res?.ok && Array.isArray(res.users)) {
-          state.allUsers = res.users;
-          renderAllUsersSection();
-        }
-      });
+      if (state.self?.isOwner) {
+        socket.emit("users:list", {}, (res) => {
+          if (res?.ok && Array.isArray(res.users)) {
+            state.allUsers = res.users;
+            renderAllUsersSection();
+          }
+        });
+      }
     } else if (tabName === "chat") {
       scrollChatToBottom(false);
     }
@@ -1679,8 +1682,17 @@
     );
   });
 
-  // ===== ALL REGISTERED USERS (App Downloads & Numbers Viewer) =====
+  // ===== OWNER-ONLY: ALL REGISTERED USERS VIEWER =====
   function renderAllUsersSection() {
+    const isOwner = Boolean(state.self?.isOwner);
+    if (el.ownerUsersSection) {
+      el.ownerUsersSection.hidden = !isOwner;
+    }
+    if (!isOwner) {
+      if (el.headerUsersCount) el.headerUsersCount.textContent = "";
+      if (el.allUsersList) el.allUsersList.innerHTML = "";
+      return;
+    }
     const list = Array.isArray(state.allUsers) ? state.allUsers : [];
     const total = list.length;
     if (el.headerUsersCount) {
@@ -2702,12 +2714,14 @@
     }
     if (localStorage.getItem("rathore_logged_in") === "1") {
       flushOutbox();
-      socket.emit("users:list", {}, (res) => {
-        if (res?.ok && Array.isArray(res.users)) {
-          state.allUsers = res.users;
-          renderAllUsersSection();
-        }
-      });
+      if (state.self?.isOwner) {
+        socket.emit("users:list", {}, (res) => {
+          if (res?.ok && Array.isArray(res.users)) {
+            state.allUsers = res.users;
+            renderAllUsersSection();
+          }
+        });
+      }
       if (state.activeChat) {
         const cur = state.activeChat;
         socket.emit("chat:open", { targetType: cur.targetType, targetId: cur.targetId }, (openRes) => {

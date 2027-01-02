@@ -12,12 +12,18 @@
   };
 
   function getOrCreateDeviceId() {
-    let id = localStorage.getItem("yaarimap_device_id");
+    let id = localStorage.getItem("rathore_device_id");
     if (!id) {
       id = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-      localStorage.setItem("yaarimap_device_id", id);
+      localStorage.setItem("rathore_device_id", id);
     }
     return id;
+  }
+
+  function sanitizePhone(raw) {
+    const digits = String(raw || "").replace(/\D/g, "");
+    if (digits.length < 10) return "";
+    return digits.slice(-10);
   }
 
   function loadJson(key, fallback) {
@@ -35,24 +41,20 @@
     } catch {}
   }
 
-  // State
+  // State (pure Mobile Number + Contacts + Groups mode)
   const state = {
     deviceId: getOrCreateDeviceId(),
     selfId: null,
-    self: null,
-    roomCode: "",
-    maxSize: 20,
-    members: [],
-    groupMessages: [],
-    dmMessagesCache: new Map(), // peerDeviceId -> msg[]
-    dmSummaries: {}, // peerDeviceId -> { text, timestamp, senderDeviceId }
-    activeDmPeer: null, // null = Group Chat, else { deviceId, name, color }
-    unreadGroup: 0,
-    unreadDms: new Map(),
-    pinnedMessage: null,
+    self: null, // { phone, name, color }
+    contacts: [], // array of userPublic objects (includes self + related/connected contacts)
+    groups: [], // array of groupSummary objects
+    dmSummaries: {}, // peerPhone -> { text, timestamp, senderPhone }
+    messagesCache: new Map(), // `${targetType}:${targetId}` -> msg[]
+    activeChat: null, // { targetType: 'dm'|'group', targetId: phone|groupId, name, color }
+    unreadCounts: new Map(), // `${targetType}:${targetId}` -> count
     meetupSpot: null,
     expenses: [],
-    starredIds: new Set(loadJson("yaarimap_starred", [])),
+    starredIds: new Set(loadJson("rathore_starred", [])),
     replyTo: null,
     editingMsg: null,
     actionTargetMsg: null,
@@ -63,7 +65,7 @@
     locationTimerId: null,
     watchId: null,
     lastCoords: null,
-    typingUsers: new Map(),
+    typingUsers: new Map(), // key `${targetType}:${targetId}` -> Set<name>
     typingTimer: null,
     deferredInstallPrompt: null,
     activeTab: "chats",
@@ -73,14 +75,12 @@
     isSatellite: false,
     meetupMarker: null,
     tempPinMarker: null,
-    markers: new Map(),
+    markers: new Map(), // phone -> marker
     hasAutoFitted: false,
-    soundEnabled: localStorage.getItem("yaarimap_sound") !== "0",
-    // Calls
-    activeCallState: null,
-    ignoredCallKey: "",
-    ringInterval: null,
+    soundEnabled: localStorage.getItem("rathore_sound") !== "0",
+    // Calls (NO "call chal rhi hai" banner!)
     inCall: false,
+    activeCallKey: null,
     callMode: "audio",
     facingMode: "user",
     localStream: null,
@@ -94,7 +94,6 @@
     isRecordingVoice: false,
   };
 
-  // DOM helper
   const $ = (id) => document.getElementById(id);
   const el = {
     toast: $("toast"),
@@ -107,38 +106,32 @@
     joinForm: $("join-form"),
     nameInput: $("name-input"),
     phoneInput: $("phone-input"),
-    roomInput: $("room-input"),
-    generateCodeBtn: $("generate-code-btn"),
     colorPicker: $("color-picker"),
     joinError: $("join-error"),
-    headerRoomCode: $("header-room-code"),
-    onlineCount: $("online-count"),
+    headerUserPhone: $("header-user-phone"),
     connectionDot: $("connection-dot"),
-    copyInviteBtn: $("copy-invite-btn"),
-    friendsInviteBtn: $("friends-invite-btn"),
-    audioCallBtn: $("audio-call-btn"),
-    videoCallBtn: $("video-call-btn"),
+    headerContactsBtn: $("header-contacts-btn"),
     locationToggleBtn: $("location-toggle-btn"),
     locationToggleLabel: $("location-toggle-label"),
     leaveRoomBtn: $("leave-room-btn"),
-    activeCallBanner: $("active-call-banner"),
-    activeCallText: $("active-call-text"),
-    declineCallBtn: $("decline-call-btn"),
-    joinActiveCallBtn: $("join-active-call-btn"),
     chatsSearchInput: $("chats-search-input"),
+    newGroupBtn: $("new-group-btn"),
     chatsList: $("chats-list"),
     chatsUnreadBadge: $("chats-unread-badge"),
     convBackBtn: $("conv-back-btn"),
     convBarAvatar: $("conv-bar-avatar"),
     convBarName: $("conv-bar-name"),
     convBarSub: $("conv-bar-sub"),
+    audioCallBtn: $("audio-call-btn"),
+    videoCallBtn: $("video-call-btn"),
+    chatAddMemberBtn: $("chat-add-member-btn"),
     chatSearchToggleBtn: $("chat-search-toggle-btn"),
-    chatSearchBar: $("chat-search-bar"),
-    chatSearchInput: $("chat-search-input"),
-    chatSearchCloseBtn: $("chat-search-close-btn"),
     openGalleryBtn: $("open-gallery-btn"),
     openStarredBtn: $("open-starred-btn"),
     openPollBtn: $("open-poll-btn"),
+    chatSearchBar: $("chat-search-bar"),
+    chatSearchInput: $("chat-search-input"),
+    chatSearchCloseBtn: $("chat-search-close-btn"),
     pinnedBanner: $("pinned-banner"),
     pinnedText: $("pinned-text"),
     unpinBtn: $("unpin-btn"),
@@ -149,31 +142,26 @@
     replyBarPreview: $("reply-bar-preview"),
     replyCancelBtn: $("reply-cancel-btn"),
     chatForm: $("chat-form"),
-    chatInput: $("chat-input"),
     mediaInput: $("media-input"),
     cameraInput: $("camera-input"),
     attachMediaBtn: $("attach-media-btn"),
     cameraCaptureBtn: $("camera-capture-btn"),
     sendPinBtn: $("send-pin-btn"),
+    chatInput: $("chat-input"),
     voiceRecordBtn: $("voice-record-btn"),
     mapFriendsStrip: $("map-friends-strip"),
     mapStyleBtn: $("map-style-btn"),
     meetupBtn: $("meetup-btn"),
     fitAllBtn: $("fit-all-btn"),
     mapEmptyBanner: $("map-empty-banner"),
-    friendsList: $("friends-list"),
+    friendsInviteBtn: $("friends-invite-btn"),
     openContactsBtn: $("open-contacts-btn"),
-    saveMyPhoneBtn: $("save-my-phone-btn"),
-    contactsModal: $("contacts-modal"),
-    contactsCloseBtn: $("contacts-close-btn"),
-    pickContactsBtn: $("pick-contacts-btn"),
-    manualPhoneForm: $("manual-phone-form"),
-    manualPhoneInput: $("manual-phone-input"),
-    contactsResultsList: $("contacts-results-list"),
     openExpensesBtn: $("open-expenses-btn"),
     toggleSoundBtn: $("toggle-sound-btn"),
+    tabNewGroupBtn: $("tab-new-group-btn"),
     setPinBtn: $("set-pin-btn"),
     installPwaBtn: $("install-pwa-btn"),
+    friendsList: $("friends-list"),
     navBtns: Array.from(document.querySelectorAll(".nav-btn")),
     tabPanels: {
       chats: $("tab-chats"),
@@ -181,6 +169,18 @@
       map: $("tab-map"),
       friends: $("tab-friends"),
     },
+    contactsModal: $("contacts-modal"),
+    contactsCloseBtn: $("contacts-close-btn"),
+    pickContactsBtn: $("pick-contacts-btn"),
+    manualPhoneForm: $("manual-phone-form"),
+    manualPhoneInput: $("manual-phone-input"),
+    contactsResultsList: $("contacts-results-list"),
+    groupModal: $("group-modal"),
+    groupCloseBtn: $("group-close-btn"),
+    groupNameInput: $("group-name-input"),
+    groupMembersChecklist: $("group-members-checklist"),
+    groupCancelBtn: $("group-cancel-btn"),
+    groupSubmitBtn: $("group-submit-btn"),
     msgActionSheet: $("msg-action-sheet"),
     actReply: $("act-reply"),
     actStar: $("act-star"),
@@ -219,19 +219,23 @@
     flipCamBtn: $("flip-cam-btn"),
     endCallBtn: $("end-call-btn"),
     lightbox: $("lightbox"),
-    lightboxImg: $("lightbox-img"),
     lightboxClose: $("lightbox-close"),
+    lightboxImg: $("lightbox-img"),
   };
 
   const socket = io({ autoConnect: true });
 
-  // ===== UTILITIES =====
+  // ===== HELPERS =====
   let toastTimeout = null;
   function showToast(message) {
     el.toast.textContent = message;
     el.toast.classList.add("show");
     clearTimeout(toastTimeout);
     toastTimeout = setTimeout(() => el.toast.classList.remove("show"), 2600);
+  }
+
+  function threadKey(targetType, targetId) {
+    return `${targetType}:${targetId}`;
   }
 
   function getInitials(name) {
@@ -288,21 +292,44 @@
     if (!msg) return "";
     if (msg.deleted) return "Message deleted";
     if (msg.type === "media") {
-      return msg.mediaType === "video" ? "🎥 Video" : msg.mediaType === "audio" ? "🎤 Voice note" : "📷 Photo";
+      return msg.mediaType === "video"
+        ? "🎥 Video"
+        : msg.mediaType === "audio"
+        ? "🎤 Voice note"
+        : "📷 Photo";
     }
     if (msg.type === "poll") return `📊 ${msg.question}`;
     if (msg.type === "location") return "📍 Location pin";
     return msg.text || "";
   }
 
-  function generateRoomCode() {
-    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let code = "";
-    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
-    return code;
+  function saveThreadBackup(targetType, targetId, list) {
+    if (!state.self?.phone) return;
+    saveJson(`rathore_msg_${state.self.phone}_${targetType}_${targetId}`, (list || []).slice(-500));
   }
 
-  // ===== AUDIO CHIME & RINGTONE (Web Audio API) =====
+  function loadThreadBackup(targetType, targetId) {
+    if (!state.self?.phone) return [];
+    return loadJson(`rathore_msg_${state.self.phone}_${targetType}_${targetId}`, []);
+  }
+
+  function getCachedMessages(targetType, targetId) {
+    const key = threadKey(targetType, targetId);
+    if (!state.messagesCache.has(key)) {
+      state.messagesCache.set(key, loadThreadBackup(targetType, targetId));
+    }
+    return state.messagesCache.get(key);
+  }
+
+  function findContact(phone) {
+    return state.contacts.find((c) => c.phone === phone) || null;
+  }
+
+  function findGroup(groupId) {
+    return state.groups.find((g) => g.id === groupId) || null;
+  }
+
+  // ===== AUDIO CHIME =====
   let audioCtx = null;
   function playChime() {
     if (!state.soundEnabled) return;
@@ -322,47 +349,9 @@
     } catch {}
   }
 
-  function startRingtone() {
-    stopRingtone();
-    if (!state.soundEnabled) return;
-    const beep = () => {
-      playChime();
-      if (navigator.vibrate) navigator.vibrate([200, 150, 200]);
-    };
-    beep();
-    state.ringInterval = setInterval(beep, 2200);
-  }
-
-  function stopRingtone() {
-    if (state.ringInterval) {
-      clearInterval(state.ringInterval);
-      state.ringInterval = null;
-    }
-  }
-
-  // ===== LOCAL STORAGE CHAT BACKUP =====
-  function saveRoomBackup() {
-    if (!state.roomCode) return;
-    saveJson(`yaarimap_grp_${state.roomCode}`, state.groupMessages.slice(-500));
-  }
-
-  function loadRoomBackup(code) {
-    return loadJson(`yaarimap_grp_${code}`, []);
-  }
-
-  function saveDmBackup(peerId, list) {
-    if (!state.roomCode || !peerId) return;
-    saveJson(`yaarimap_dm_${state.roomCode}_${peerId}`, (list || []).slice(-500));
-  }
-
-  function loadDmBackup(peerId) {
-    if (!state.roomCode || !peerId) return [];
-    return loadJson(`yaarimap_dm_${state.roomCode}_${peerId}`, []);
-  }
-
   // ===== APP LOCK =====
   function checkAppLockOnStart() {
-    const savedPin = localStorage.getItem("yaarimap_app_pin");
+    const savedPin = localStorage.getItem("rathore_app_pin");
     if (savedPin) {
       el.lockScreen.hidden = false;
       el.lockPinInput.value = "";
@@ -371,7 +360,7 @@
   }
 
   el.lockUnlockBtn.addEventListener("click", () => {
-    const savedPin = localStorage.getItem("yaarimap_app_pin");
+    const savedPin = localStorage.getItem("rathore_app_pin");
     if (el.lockPinInput.value.trim() === savedPin) {
       el.lockScreen.hidden = true;
       el.lockError.hidden = true;
@@ -382,10 +371,10 @@
   });
 
   el.setPinBtn.addEventListener("click", () => {
-    const existing = localStorage.getItem("yaarimap_app_pin");
+    const existing = localStorage.getItem("rathore_app_pin");
     if (existing) {
       if (window.confirm("App Lock hatana chahte hain?")) {
-        localStorage.removeItem("yaarimap_app_pin");
+        localStorage.removeItem("rathore_app_pin");
         el.setPinBtn.textContent = "🔒 App Lock";
         showToast("App Lock hata diya gaya.");
       }
@@ -393,7 +382,7 @@
     }
     const pin = window.prompt("Naya 4-digit PIN set karein:");
     if (pin && /^\d{4}$/.test(pin.trim())) {
-      localStorage.setItem("yaarimap_app_pin", pin.trim());
+      localStorage.setItem("rathore_app_pin", pin.trim());
       el.setPinBtn.textContent = "🔒 Lock ON";
       showToast("App Lock PIN set ho gaya!");
     } else if (pin !== null) {
@@ -407,7 +396,7 @@
 
   el.toggleSoundBtn.addEventListener("click", () => {
     state.soundEnabled = !state.soundEnabled;
-    localStorage.setItem("yaarimap_sound", state.soundEnabled ? "1" : "0");
+    localStorage.setItem("rathore_sound", state.soundEnabled ? "1" : "0");
     updateSoundBtn();
     if (state.soundEnabled) playChime();
   });
@@ -428,7 +417,7 @@
     }
   });
 
-  // ===== JOIN & AUTO-LOGIN =====
+  // ===== LOGIN / AUTO-LOGIN (Mobile Number Only) =====
   function initColorPicker() {
     el.colorPicker.innerHTML = "";
     AVATAR_COLORS.forEach((color) => {
@@ -445,17 +434,20 @@
     });
   }
 
-  function initJoinForm() {
+  function showJoinError(msg) {
+    el.joinError.textContent = msg;
+    el.joinError.hidden = false;
+  }
+
+  function initLoginForm() {
     updateSoundBtn();
-    if (localStorage.getItem("yaarimap_app_pin")) el.setPinBtn.textContent = "🔒 Lock ON";
+    if (localStorage.getItem("rathore_app_pin")) el.setPinBtn.textContent = "🔒 Lock ON";
     checkAppLockOnStart();
 
-    const savedName = localStorage.getItem("yaarimap_name") || "";
-    const savedPhone = localStorage.getItem("yaarimap_phone") || "";
-    const savedRoom = localStorage.getItem("yaarimap_room") || "";
-    const savedColor = localStorage.getItem("yaarimap_color");
-    const hasJoined = localStorage.getItem("yaarimap_joined") === "1";
-    const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
+    const savedName = localStorage.getItem("rathore_name") || "";
+    const savedPhone = localStorage.getItem("rathore_phone") || "";
+    const savedColor = localStorage.getItem("rathore_color");
+    const loggedIn = localStorage.getItem("rathore_logged_in") === "1";
 
     state.selectedColor =
       savedColor && AVATAR_COLORS.includes(savedColor)
@@ -464,125 +456,89 @@
 
     initColorPicker();
     el.nameInput.value = savedName;
-    if (el.phoneInput) el.phoneInput.value = savedPhone;
-    el.roomInput.value = (urlRoom || savedRoom).toUpperCase().slice(0, 16);
+    el.phoneInput.value = savedPhone;
 
-    el.generateCodeBtn.addEventListener("click", () => {
-      el.roomInput.value = generateRoomCode();
-      showToast("Naya room code ready hai!");
-    });
-    el.roomInput.addEventListener("input", () => {
-      el.roomInput.value = el.roomInput.value.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 16);
-    });
     el.joinForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      joinRoom(el.nameInput.value.trim(), el.roomInput.value.trim(), false);
+      loginWithPhone(el.nameInput.value.trim(), el.phoneInput.value.trim(), false);
     });
 
-    if (hasJoined && savedName && savedRoom && (!urlRoom || urlRoom.toUpperCase() === savedRoom.toUpperCase())) {
+    if (loggedIn && savedName && sanitizePhone(savedPhone)) {
       el.joinScreen.hidden = true;
       el.appScreen.hidden = false;
-      state.roomCode = savedRoom.toUpperCase();
-      el.headerRoomCode.textContent = state.roomCode;
-      state.groupMessages = loadRoomBackup(state.roomCode);
-      state.self = { id: null, deviceId: state.deviceId, name: savedName, color: state.selectedColor };
+      state.self = { phone: sanitizePhone(savedPhone), name: savedName, color: state.selectedColor };
+      el.headerUserPhone.textContent = state.self.phone;
       renderChatsList();
-      if (socket.connected) joinRoom(savedName, savedRoom, true);
+      if (socket.connected) loginWithPhone(savedName, savedPhone, true);
     }
   }
 
-  function showJoinError(msg) {
-    el.joinError.textContent = msg;
-    el.joinError.hidden = false;
-  }
-
-  function joinRoom(name, roomCode, silent = false) {
+  function loginWithPhone(name, rawPhone, silent = false) {
     el.joinError.hidden = true;
+    const phone = sanitizePhone(rawPhone);
     if (!name) return showJoinError("Apna naam likhein.");
-    if (roomCode.length < 3) return showJoinError("Room code kam se kam 3 characters ka hona chahiye.");
-
-    const phone = (el.phoneInput?.value || localStorage.getItem("yaarimap_phone") || "").trim();
-    if (phone) localStorage.setItem("yaarimap_phone", phone);
+    if (!phone) return showJoinError("Valid 10-digit mobile number daalein.");
 
     socket.emit(
-      "room:join",
-      { name, roomCode, phone, color: state.selectedColor, deviceId: state.deviceId, silent },
+      "auth:login",
+      { name, phone, color: state.selectedColor, deviceId: state.deviceId },
       (res) => {
         if (!res || !res.ok) {
           el.appScreen.hidden = true;
           el.joinScreen.hidden = false;
-          return showJoinError(res?.error || "Room join nahi ho paaya.");
+          return showJoinError(res?.error || "Login nahi ho paaya.");
         }
 
-        localStorage.setItem("yaarimap_name", res.self.name);
-        localStorage.setItem("yaarimap_room", res.roomCode);
-        localStorage.setItem("yaarimap_color", res.self.color);
-        localStorage.setItem("yaarimap_joined", "1");
+        localStorage.setItem("rathore_name", res.self.name);
+        localStorage.setItem("rathore_phone", res.self.phone);
+        localStorage.setItem("rathore_color", res.self.color);
+        localStorage.setItem("rathore_logged_in", "1");
 
         state.selfId = res.selfId;
         state.self = res.self;
-        state.roomCode = res.roomCode;
-        state.maxSize = res.maxSize;
-        state.members = res.members || [];
+        state.contacts = res.contacts || [];
+        state.groups = res.groups || [];
         state.dmSummaries = res.dmSummaries || {};
-        state.pinnedMessage = res.pinnedMessage || null;
         state.meetupSpot = res.meetupSpot || null;
         state.expenses = res.expenses || [];
         state.hasAutoFitted = false;
 
-        // Merge server messages with local backup if server was reset
-        const serverMsgs = Array.isArray(res.messages) ? res.messages : [];
-        const localMsgs = loadRoomBackup(res.roomCode);
-        if (serverMsgs.length >= localMsgs.length || serverMsgs.length > 0) {
-          const map = new Map();
-          localMsgs.forEach((m) => m?.id && map.set(m.id, m));
-          serverMsgs.forEach((m) => m?.id && map.set(m.id, m));
-          state.groupMessages = Array.from(map.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-          saveRoomBackup();
-        } else {
-          state.groupMessages = localMsgs;
-        }
-
-        const nextUrl = new URL(window.location.href);
-        nextUrl.searchParams.set("room", res.roomCode);
-        window.history.replaceState({}, "", nextUrl.toString());
-
-        el.headerRoomCode.textContent = res.roomCode;
+        el.headerUserPhone.textContent = res.self.phone;
         el.joinScreen.hidden = true;
         el.appScreen.hidden = false;
 
-        updatePinnedBanner();
-        updateActiveCallBanner(res.activeCall || null);
         renderChatsList();
-        renderMembers();
-        if (state.activeTab === "chat") renderCurrentConversation();
+        renderContactsTab();
+        if (state.activeTab === "chat" && state.activeChat) {
+          renderCurrentConversation();
+        }
 
         reportBattery();
         maybeAutoResumeLocation();
 
         if (!silent) {
           switchTab("chats");
-          showToast(`Room ${res.roomCode} join ho gaya!`);
+          showToast(`Welcome ${res.self.name}!`);
         }
       }
     );
   }
 
-  function leaveRoom() {
+  function logoutAccount() {
     if (state.inCall) endCall();
     stopLocationSharing(false, true);
-    socket.emit("room:leave");
-    localStorage.removeItem("yaarimap_joined");
-    state.roomCode = "";
-    state.members = [];
-    state.activeDmPeer = null;
-    state.unreadDms.clear();
-    state.unreadGroup = 0;
+    socket.emit("auth:logout");
+    localStorage.removeItem("rathore_logged_in");
+    state.self = null;
+    state.contacts = [];
+    state.groups = [];
+    state.activeChat = null;
+    state.unreadCounts.clear();
     updateUnreadBadge();
     clearAllMarkers();
     el.appScreen.hidden = true;
     el.joinScreen.hidden = false;
-    showToast("Aap room se bahar aa gaye.");
+    showToast("Aap logout ho gaye.");
   }
 
   // ===== TABS =====
@@ -605,15 +561,16 @@
         updateMapMarkers();
         if (!state.hasAutoFitted) fitAllLocations();
       }, 60);
+    } else if (tabName === "friends") {
+      renderContactsTab();
     } else if (tabName === "chat") {
       scrollChatToBottom(false);
     }
   }
 
-  // ===== UNREAD BADGES =====
   function updateUnreadBadge() {
-    let total = state.unreadGroup;
-    state.unreadDms.forEach((n) => (total += n));
+    let total = 0;
+    state.unreadCounts.forEach((n) => (total += n));
     if (total > 0) {
       el.chatsUnreadBadge.textContent = total > 99 ? "99+" : String(total);
       el.chatsUnreadBadge.hidden = false;
@@ -622,64 +579,91 @@
     }
   }
 
-  // ===== WHATSAPP-STYLE CHATS HOME PAGE =====
+  // ===== WHATSAPP-STYLE CHATS HOME PAGE (Groups + 1-on-1 Contacts line by line) =====
   function renderChatsList() {
     const q = state.chatsSearchQuery.toLowerCase().trim();
     el.chatsList.innerHTML = "";
 
-    const onlineCount = state.members.filter((m) => m.online).length;
-    const lastGroup = state.groupMessages[state.groupMessages.length - 1] || null;
-    const groupTitle = `${state.roomCode || "Group"} (Group)`;
+    const rows = [];
 
-    if (!q || groupTitle.toLowerCase().includes(q) || "group".includes(q)) {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "chat-list-row";
-      row.innerHTML = `
-        <div class="chat-row-avatar-wrap">
-          <img src="/icons/logo.jpg" class="chat-row-avatar" alt="Group" />
-          <span class="chat-row-online-dot"></span>
-        </div>
-        <div class="chat-row-main">
-          <div class="chat-row-top">
-            <span class="chat-row-name"></span>
-            <span class="chat-row-time"></span>
-          </div>
-          <div class="chat-row-bottom">
-            <span class="chat-row-preview"></span>
-            <span class="unread-pill" ${state.unreadGroup > 0 ? "" : "hidden"}>${state.unreadGroup}</span>
-          </div>
-        </div>
-      `;
-      row.querySelector(".chat-row-name").textContent = groupTitle;
-      row.querySelector(".chat-row-time").textContent = lastGroup ? formatTime(lastGroup.timestamp) : "";
-      row.querySelector(".chat-row-preview").textContent = lastGroup
-        ? `${lastGroup.type === "system" ? "" : lastGroup.senderName + ": "}${msgPreviewText(lastGroup)}`
-        : `${onlineCount} friend(s) online`;
-      row.addEventListener("click", openGroupChat);
-      el.chatsList.appendChild(row);
-    }
+    // Add all Groups
+    state.groups.forEach((grp) => {
+      rows.push({
+        type: "group",
+        id: grp.id,
+        name: grp.name,
+        color: "#16a34a",
+        online: grp.members.some((m) => m.phone !== state.self?.phone && m.online),
+        preview: grp.lastMessage
+          ? `${grp.lastMessage.type === "system" ? "" : grp.lastMessage.senderName + ": "}${grp.lastMessage.text}`
+          : `${grp.members.length} members`,
+        timestamp: grp.lastMessage?.timestamp || grp.createdAt || 0,
+        unread: state.unreadCounts.get(threadKey("group", grp.id)) || 0,
+        group: grp,
+      });
+    });
 
-    const friends = state.members
-      .filter((m) => m.deviceId && m.deviceId !== state.deviceId)
-      .filter((m) => !q || m.name.toLowerCase().includes(q))
-      .sort((a, b) => {
-        const ta = state.dmSummaries[a.deviceId]?.timestamp || 0;
-        const tb = state.dmSummaries[b.deviceId]?.timestamp || 0;
-        if (tb !== ta) return tb - ta;
-        return Number(Boolean(b.online)) - Number(Boolean(a.online));
+    // Add all connected Contacts (except self)
+    state.contacts
+      .filter((c) => c.phone && c.phone !== state.self?.phone)
+      .forEach((c) => {
+        const sum = state.dmSummaries[c.phone];
+        const dist = c.sharingLocation && c.location ? formatDistance(c.location.lat, c.location.lng) : "";
+        rows.push({
+          type: "dm",
+          id: c.phone,
+          name: c.name,
+          phone: c.phone,
+          color: c.color || "#2563eb",
+          online: Boolean(c.online),
+          preview: sum
+            ? sum.text
+            : c.online
+            ? `Online${dist ? " • " + dist : ""}`
+            : c.lastSeen
+            ? `Last seen ${formatAgo(c.lastSeen)}`
+            : c.phone,
+          timestamp: sum?.timestamp || 0,
+          unread: state.unreadCounts.get(threadKey("dm", c.phone)) || 0,
+          contact: c,
+        });
       });
 
-    friends.forEach((m) => {
-      const summary = state.dmSummaries[m.deviceId];
-      const unread = state.unreadDms.get(m.deviceId) || 0;
+    const filtered = rows
+      .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.phone && r.phone.includes(q)))
+      .sort((a, b) => {
+        if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+        return Number(b.online) - Number(a.online);
+      });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.padding = "32px 20px";
+      empty.style.textAlign = "center";
+      empty.style.color = "#64748b";
+      empty.innerHTML = `
+        <div style="font-size:2rem;margin-bottom:8px;">📱</div>
+        <div style="font-weight:700;color:#0f172a;margin-bottom:6px;">Abhi koi contact connect nahi hai</div>
+        <div style="font-size:0.84rem;margin-bottom:14px;">Phone Contacts se connect karein ya 10-digit mobile number add karein!</div>
+      `;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary";
+      btn.textContent = "📇 Contacts Se Connect Karein";
+      btn.addEventListener("click", () => (el.contactsModal.hidden = false));
+      empty.appendChild(btn);
+      el.chatsList.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((item) => {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "chat-list-row";
       row.innerHTML = `
         <div class="chat-row-avatar-wrap">
           <div class="chat-row-avatar"></div>
-          ${m.online ? '<span class="chat-row-online-dot"></span>' : ""}
+          ${item.online ? '<span class="chat-row-online-dot"></span>' : ""}
         </div>
         <div class="chat-row-main">
           <div class="chat-row-top">
@@ -688,95 +672,113 @@
           </div>
           <div class="chat-row-bottom">
             <span class="chat-row-preview"></span>
-            <span class="unread-pill" ${unread > 0 ? "" : "hidden"}>${unread}</span>
+            <span class="unread-pill" ${item.unread > 0 ? "" : "hidden"}>${item.unread}</span>
           </div>
         </div>
       `;
       const av = row.querySelector(".chat-row-avatar");
-      av.style.background = m.color || "#2563eb";
-      av.textContent = getInitials(m.name);
-      row.querySelector(".chat-row-name").textContent = m.name;
-      row.querySelector(".chat-row-time").textContent = summary ? formatTime(summary.timestamp) : "";
-      const dist = m.sharingLocation && m.location ? formatDistance(m.location.lat, m.location.lng) : "";
-      row.querySelector(".chat-row-preview").textContent = summary
-        ? summary.text
-        : m.online
-        ? `Online${dist ? " • " + dist : ""}`
-        : m.lastSeen
-        ? `Last seen ${formatAgo(m.lastSeen)}`
-        : "Private chat shuru karein";
-      row.addEventListener("click", () => openDmChat(m));
+      av.style.background = item.color;
+      av.textContent = item.type === "group" ? "👥" : getInitials(item.name);
+      row.querySelector(".chat-row-name").textContent = item.name;
+      row.querySelector(".chat-row-time").textContent = item.timestamp ? formatTime(item.timestamp) : "";
+      row.querySelector(".chat-row-preview").textContent = item.preview;
+      row.addEventListener("click", () => {
+        if (item.type === "group") openGroupChat(item.group);
+        else openDmChat(item.contact);
+      });
       el.chatsList.appendChild(row);
     });
   }
 
   // ===== OPEN CONVERSATIONS =====
-  function openGroupChat() {
-    state.activeDmPeer = null;
-    state.unreadGroup = 0;
+  function openGroupChat(grp) {
+    if (!grp) return;
+    state.activeChat = { targetType: "group", targetId: grp.id, name: grp.name, color: "#16a34a" };
+    state.unreadCounts.delete(threadKey("group", grp.id));
     state.searchQuery = "";
     el.chatSearchBar.hidden = true;
     el.chatSearchInput.value = "";
     clearReply();
     updateUnreadBadge();
 
-    el.convBarAvatar.textContent = "G";
+    el.convBarAvatar.textContent = "👥";
     el.convBarAvatar.style.background = "#16a34a";
-    el.convBarName.textContent = `${state.roomCode} Group`;
-    const onlineCount = state.members.filter((m) => m.online).length;
-    el.convBarSub.textContent = `${onlineCount} online`;
+    el.convBarName.textContent = grp.name;
+    el.convBarSub.textContent = `${grp.members.length} members`;
     el.openPollBtn.hidden = false;
-    el.chatInput.placeholder = "Group message likhein...";
-    updatePinnedBanner();
+    el.chatAddMemberBtn.hidden = false;
+    el.chatInput.placeholder = `${grp.name} mein likhein...`;
+    updatePinnedBanner(grp.pinnedMessage || null);
 
     renderCurrentConversation();
     switchTab("chat");
-    socket.emit("chat:mark-read", { peerDeviceId: null });
-  }
 
-  function openDmChat(member) {
-    if (!member || !member.deviceId || member.deviceId === state.deviceId) return;
-    state.activeDmPeer = { deviceId: member.deviceId, name: member.name, color: member.color || "#16a34a" };
-    state.unreadDms.delete(member.deviceId);
-    state.searchQuery = "";
-    el.chatSearchBar.hidden = true;
-    el.chatSearchInput.value = "";
-    clearReply();
-    updateUnreadBadge();
-
-    el.convBarAvatar.textContent = getInitials(member.name);
-    el.convBarAvatar.style.background = state.activeDmPeer.color;
-    el.convBarName.textContent = member.name;
-    el.convBarSub.textContent = member.online ? "Online" : member.lastSeen ? `Last seen ${formatAgo(member.lastSeen)}` : "Offline";
-    el.openPollBtn.hidden = true;
-    el.pinnedBanner.hidden = true;
-    el.chatInput.placeholder = `${member.name} ko message...`;
-
-    const cached = loadDmBackup(member.deviceId);
-    state.dmMessagesCache.set(member.deviceId, cached);
-    renderCurrentConversation();
-    switchTab("chat");
-
-    socket.emit("dm:open", { peerDeviceId: member.deviceId }, (res) => {
+    socket.emit("chat:open", { targetType: "group", targetId: grp.id }, (res) => {
       if (!res?.ok) return;
-      const mergedMap = new Map();
-      cached.forEach((m) => m?.id && mergedMap.set(m.id, m));
-      (res.messages || []).forEach((m) => m?.id && mergedMap.set(m.id, m));
-      const merged = Array.from(mergedMap.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-      state.dmMessagesCache.set(member.deviceId, merged);
-      saveDmBackup(member.deviceId, merged);
-      if (state.activeDmPeer?.deviceId === member.deviceId) {
+      const merged = mergeMessages(getCachedMessages("group", grp.id), res.messages || []);
+      state.messagesCache.set(threadKey("group", grp.id), merged);
+      saveThreadBackup("group", grp.id, merged);
+      if (state.activeChat?.targetType === "group" && state.activeChat.targetId === grp.id) {
+        updatePinnedBanner(res.pinnedMessage || null);
         renderCurrentConversation();
-        socket.emit("chat:mark-read", { peerDeviceId: member.deviceId });
+        socket.emit("chat:mark-read", { targetType: "group", targetId: grp.id });
       }
     });
   }
 
+  function openDmChat(contact) {
+    if (!contact || !contact.phone || contact.phone === state.self?.phone) return;
+    state.activeChat = {
+      targetType: "dm",
+      targetId: contact.phone,
+      name: contact.name || contact.phone,
+      color: contact.color || "#2563eb",
+    };
+    state.unreadCounts.delete(threadKey("dm", contact.phone));
+    state.searchQuery = "";
+    el.chatSearchBar.hidden = true;
+    el.chatSearchInput.value = "";
+    clearReply();
+    updateUnreadBadge();
+
+    el.convBarAvatar.textContent = getInitials(state.activeChat.name);
+    el.convBarAvatar.style.background = state.activeChat.color;
+    el.convBarName.textContent = state.activeChat.name;
+    el.convBarSub.textContent = contact.online
+      ? "Online"
+      : contact.lastSeen
+      ? `Last seen ${formatAgo(contact.lastSeen)}`
+      : contact.phone;
+    el.openPollBtn.hidden = true;
+    el.chatAddMemberBtn.hidden = true;
+    el.pinnedBanner.hidden = true;
+    el.chatInput.placeholder = `${state.activeChat.name} ko message...`;
+
+    renderCurrentConversation();
+    switchTab("chat");
+
+    socket.emit("chat:open", { targetType: "dm", targetId: contact.phone }, (res) => {
+      if (!res?.ok) return;
+      const merged = mergeMessages(getCachedMessages("dm", contact.phone), res.messages || []);
+      state.messagesCache.set(threadKey("dm", contact.phone), merged);
+      saveThreadBackup("dm", contact.phone, merged);
+      if (state.activeChat?.targetType === "dm" && state.activeChat.targetId === contact.phone) {
+        renderCurrentConversation();
+        socket.emit("chat:mark-read", { targetType: "dm", targetId: contact.phone });
+      }
+    });
+  }
+
+  function mergeMessages(localList, serverList) {
+    const map = new Map();
+    (localList || []).forEach((m) => m?.id && map.set(m.id, m));
+    (serverList || []).forEach((m) => m?.id && map.set(m.id, m));
+    return Array.from(map.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  }
+
   function getActiveMessages() {
-    if (state.activeDmPeer) {
-      return state.dmMessagesCache.get(state.activeDmPeer.deviceId) || [];
-    }
-    return state.groupMessages;
+    if (!state.activeChat) return [];
+    return getCachedMessages(state.activeChat.targetType, state.activeChat.targetId);
   }
 
   function renderCurrentConversation() {
@@ -790,30 +792,29 @@
       }
       appendMessage(msg);
     });
+    updateTypingUI();
     scrollChatToBottom(true);
   }
 
   // ===== PINNED BANNER =====
-  function updatePinnedBanner() {
-    if (state.activeDmPeer || !state.pinnedMessage) {
+  function updatePinnedBanner(pinned) {
+    if (!state.activeChat || state.activeChat.targetType !== "group" || !pinned) {
       el.pinnedBanner.hidden = true;
       return;
     }
-    el.pinnedText.textContent = `📌 ${state.pinnedMessage.senderName}: ${state.pinnedMessage.text}`;
+    el.pinnedText.textContent = `📌 ${pinned.senderName}: ${pinned.text}`;
     el.pinnedBanner.hidden = false;
   }
 
   el.unpinBtn.addEventListener("click", () => {
-    socket.emit("chat:pin", { msgId: null });
+    if (state.activeChat?.targetType === "group") {
+      socket.emit("chat:pin", { targetType: "group", targetId: state.activeChat.targetId, msgId: null });
+    }
   });
 
   // ===== REPLY & ACTION SHEET =====
   function setReply(msg) {
-    state.replyTo = {
-      id: msg.id,
-      senderName: msg.senderName || "Friend",
-      text: msgPreviewText(msg).slice(0, 100),
-    };
+    state.replyTo = { id: msg.id, senderName: msg.senderName || "Friend", text: msgPreviewText(msg).slice(0, 100) };
     el.replyBarSender.textContent = state.replyTo.senderName;
     el.replyBarPreview.textContent = state.replyTo.text;
     el.replyBar.hidden = false;
@@ -831,10 +832,10 @@
   function openActionSheet(msg) {
     if (!msg || msg.type === "system") return;
     state.actionTargetMsg = msg;
-    const isMine = msg.senderDeviceId === state.deviceId || msg.senderId === state.selfId;
+    const isMine = msg.senderPhone === state.self?.phone;
     el.actEdit.hidden = !isMine || msg.type !== "text" || msg.deleted;
     el.actDelete.hidden = !isMine || msg.deleted;
-    el.actPin.hidden = Boolean(state.activeDmPeer) || msg.deleted;
+    el.actPin.hidden = state.activeChat?.targetType !== "group" || msg.deleted;
     el.actStar.textContent = state.starredIds.has(msg.id) ? "⭐ Unstar" : "⭐ Star";
     el.msgActionSheet.hidden = false;
   }
@@ -851,11 +852,12 @@
 
   document.querySelectorAll(".react-emoji").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (!state.actionTargetMsg) return;
+      if (!state.actionTargetMsg || !state.activeChat) return;
       socket.emit("chat:react", {
+        targetType: state.activeChat.targetType,
+        targetId: state.activeChat.targetId,
         msgId: state.actionTargetMsg.id,
         emoji: btn.dataset.emoji,
-        peerDeviceId: state.activeDmPeer?.deviceId || null,
       });
       closeActionSheet();
     });
@@ -876,12 +878,18 @@
       state.starredIds.add(m.id);
       showToast("Message starred ⭐");
     }
-    saveJson("yaarimap_starred", Array.from(state.starredIds));
+    saveJson("rathore_starred", Array.from(state.starredIds));
     closeActionSheet();
   });
 
   el.actPin.addEventListener("click", () => {
-    if (state.actionTargetMsg) socket.emit("chat:pin", { msgId: state.actionTargetMsg.id });
+    if (state.actionTargetMsg && state.activeChat?.targetType === "group") {
+      socket.emit("chat:pin", {
+        targetType: "group",
+        targetId: state.activeChat.targetId,
+        msgId: state.actionTargetMsg.id,
+      });
+    }
     closeActionSheet();
   });
 
@@ -908,10 +916,11 @@
 
   el.actDelete.addEventListener("click", () => {
     const m = state.actionTargetMsg;
-    if (!m) return;
+    if (!m || !state.activeChat) return;
     socket.emit("chat:delete", {
+      targetType: state.activeChat.targetType,
+      targetId: state.activeChat.targetId,
       msgId: m.id,
-      peerDeviceId: state.activeDmPeer?.deviceId || null,
     });
     closeActionSheet();
   });
@@ -931,10 +940,10 @@
       return;
     }
 
-    const isSelf = msg.senderId === state.selfId || (Boolean(msg.senderDeviceId) && msg.senderDeviceId === state.deviceId);
+    const isSelf = msg.senderPhone === state.self?.phone;
     row.className = `msg-row ${isSelf ? "self" : "other"}`;
 
-    if (!isSelf && !state.activeDmPeer) {
+    if (!isSelf && state.activeChat?.targetType === "group") {
       const sender = document.createElement("div");
       sender.className = "msg-sender";
       sender.style.color = msg.senderColor || "#0284c7";
@@ -945,7 +954,7 @@
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
     bubble.addEventListener("click", (e) => {
-      if (e.target.closest("button, img, video, audio")) return;
+      if (e.target.closest("button, a, img, video, audio")) return;
       openActionSheet(msg);
     });
 
@@ -1006,7 +1015,7 @@
       (msg.options || []).forEach((opt) => {
         const count = opt.votes?.length || 0;
         const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
-        const voted = (opt.votes || []).includes(state.deviceId);
+        const voted = (opt.votes || []).includes(state.self?.phone);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `poll-option${voted ? " voted" : ""}`;
@@ -1019,7 +1028,13 @@
         cnt.textContent = `${count} (${pct}%)`;
         btn.append(bar, lbl, cnt);
         btn.addEventListener("click", () => {
-          socket.emit("chat:vote-poll", { msgId: msg.id, optionId: opt.id });
+          if (state.activeChat?.targetType === "group") {
+            socket.emit("chat:vote-poll", {
+              targetId: state.activeChat.targetId,
+              msgId: msg.id,
+              optionId: opt.id,
+            });
+          }
         });
         card.appendChild(btn);
       });
@@ -1046,7 +1061,7 @@
       dirLink.className = "location-card-btn";
       dirLink.style.textAlign = "center";
       dirLink.style.textDecoration = "none";
-      dirLink.textContent = "🧭 Google Maps Directions";
+      dirLink.textContent = "🧭 Directions";
       card.append(title, coords, viewBtn, dirLink);
       bubble.appendChild(card);
     } else {
@@ -1077,7 +1092,7 @@
 
     if (isSelf && !msg.deleted) {
       const tick = document.createElement("span");
-      const othersRead = (msg.readBy || []).some((id) => id !== state.deviceId);
+      const othersRead = (msg.readBy || []).some((p) => p !== state.self?.phone);
       tick.className = `msg-tick${othersRead ? " read" : ""}`;
       tick.textContent = othersRead ? "✓✓" : "✓";
       metaRow.appendChild(tick);
@@ -1086,21 +1101,22 @@
     bubble.appendChild(metaRow);
     row.appendChild(bubble);
 
-    // Reactions bar
     if (msg.reactions && Object.keys(msg.reactions).length > 0 && !msg.deleted) {
       const rBar = document.createElement("div");
       rBar.className = "msg-reactions";
-      Object.entries(msg.reactions).forEach(([emoji, users]) => {
-        if (!Array.isArray(users) || users.length === 0) return;
+      Object.entries(msg.reactions).forEach(([emoji, usersList]) => {
+        if (!Array.isArray(usersList) || usersList.length === 0) return;
         const p = document.createElement("button");
         p.type = "button";
-        p.className = `reaction-pill${users.includes(state.deviceId) ? " mine" : ""}`;
-        p.textContent = `${emoji} ${users.length}`;
+        p.className = `reaction-pill${usersList.includes(state.self?.phone) ? " mine" : ""}`;
+        p.textContent = `${emoji} ${usersList.length}`;
         p.addEventListener("click", () => {
+          if (!state.activeChat) return;
           socket.emit("chat:react", {
+            targetType: state.activeChat.targetType,
+            targetId: state.activeChat.targetId,
             msgId: msg.id,
             emoji,
-            peerDeviceId: state.activeDmPeer?.deviceId || null,
           });
         });
         rBar.appendChild(p);
@@ -1111,12 +1127,6 @@
     el.messagesContainer.appendChild(row);
   }
 
-  function replaceOrAppendMessageInState(list, updated) {
-    const idx = list.findIndex((m) => m.id === updated.id);
-    if (idx >= 0) list[idx] = updated;
-    else list.push(updated);
-  }
-
   function scrollChatToBottom(force) {
     const c = el.messagesContainer;
     if (force || c.scrollHeight - c.scrollTop - c.clientHeight < 150) {
@@ -1125,8 +1135,14 @@
   }
 
   function updateTypingUI() {
-    const names = Array.from(state.typingUsers.values()).filter(Boolean);
-    if (!names.length || state.activeDmPeer) {
+    if (!state.activeChat) {
+      el.typingIndicator.hidden = true;
+      return;
+    }
+    const key = threadKey(state.activeChat.targetType, state.activeChat.targetId);
+    const set = state.typingUsers.get(key);
+    const names = set ? Array.from(set) : [];
+    if (!names.length) {
       el.typingIndicator.hidden = true;
       return;
     }
@@ -1135,7 +1151,7 @@
       names.length === 1 ? `${names[0]} likh rahe hain...` : `${names.slice(0, 2).join(", ")} likh rahe hain...`;
   }
 
-  // ===== IMAGE COMPRESSION & UPLOAD (PHOTO / VIDEO / VOICE NOTE) =====
+  // ===== IMAGE COMPRESSION & UPLOAD =====
   function compressImage(file) {
     return new Promise((resolve) => {
       if (!file.type.startsWith("image/") || file.type === "image/gif" || file.size < 350 * 1024) {
@@ -1167,11 +1183,17 @@
   }
 
   async function uploadAndSendBlob(blob, mimeType, captionText = "") {
-    if (!blob || state.isUploading) return;
+    if (!blob || state.isUploading || !state.activeChat) return;
     if (blob.size > 20 * 1024 * 1024) return showToast("File 20 MB se chhoti honi chahiye.");
 
     state.isUploading = true;
-    showToast(mimeType.startsWith("video/") ? "Video bhej rahe hain..." : mimeType.startsWith("audio/") ? "Voice note bhej rahe hain..." : "Photo bhej rahe hain...");
+    showToast(
+      mimeType.startsWith("video/")
+        ? "Video bhej rahe hain..."
+        : mimeType.startsWith("audio/")
+        ? "Voice note bhej rahe hain..."
+        : "Photo bhej rahe hain..."
+    );
 
     try {
       const res = await fetch("/api/upload", {
@@ -1182,12 +1204,14 @@
       const data = await res.json();
       if (!res.ok || !data.ok) return showToast(data.error || "Upload fail ho gaya.");
 
-      const payload = { url: data.url, mediaType: data.mediaType, caption: captionText, replyTo: state.replyTo };
-      if (state.activeDmPeer) {
-        socket.emit("dm:send-media", { ...payload, peerDeviceId: state.activeDmPeer.deviceId });
-      } else {
-        socket.emit("chat:send-media", payload);
-      }
+      socket.emit("chat:send-media", {
+        targetType: state.activeChat.targetType,
+        targetId: state.activeChat.targetId,
+        url: data.url,
+        mediaType: data.mediaType,
+        caption: captionText,
+        replyTo: state.replyTo,
+      });
       el.chatInput.value = "";
       clearReply();
     } catch {
@@ -1206,7 +1230,6 @@
     await uploadAndSendBlob(processed, type, el.chatInput.value.trim());
   }
 
-  // Voice Note recorder
   async function toggleVoiceRecord() {
     if (state.isRecordingVoice && state.mediaRecorder) {
       state.mediaRecorder.stop();
@@ -1241,17 +1264,198 @@
     }
   }
 
+  // ===== PHONE CONTACTS AUTO-CONNECT & SMS/WHATSAPP INVITE =====
+  function buildInviteMessage() {
+    const url = window.location.origin;
+    return `Rathore app download karo! Hum sab mobile number se direct chat, call aur live location share kar rahe hain.\nDownload/Open: ${url}`;
+  }
+
+  function renderContactResults(results) {
+    el.contactsResultsList.innerHTML = "";
+    if (!results || !results.length) {
+      el.contactsResultsList.textContent = "Koi contact nahi mila.";
+      return;
+    }
+
+    const inviteMsg = buildInviteMessage();
+    results.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "expense-row";
+
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const title = document.createElement("strong");
+      title.textContent = item.name || item.rawPhone;
+      const sub = document.createElement("div");
+      sub.style.fontSize = "0.74rem";
+      sub.style.color = item.registered ? "#15803d" : "#64748b";
+      sub.textContent = item.registered
+        ? `${item.phone} • App par hain (Connected ✅)`
+        : `${item.rawPhone || item.phone} • App nahi hai`;
+      info.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "friend-actions";
+
+      if (item.registered && item.member && item.member.phone !== state.self?.phone) {
+        const chatBtn = document.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "btn btn-primary btn-sm";
+        chatBtn.textContent = "Chat";
+        chatBtn.addEventListener("click", () => {
+          el.contactsModal.hidden = true;
+          openDmChat(item.member);
+        });
+        actions.appendChild(chatBtn);
+      } else if (item.phone) {
+        const smsLink = document.createElement("a");
+        smsLink.href = `sms:${encodeURIComponent(item.phone)}?body=${encodeURIComponent(inviteMsg)}`;
+        smsLink.className = "btn btn-secondary btn-sm";
+        smsLink.style.textDecoration = "none";
+        smsLink.textContent = "SMS";
+
+        const waNum = item.phone.length === 10 ? `91${item.phone}` : item.phone;
+        const waLink = document.createElement("a");
+        waLink.href = `https://wa.me/${waNum}?text=${encodeURIComponent(inviteMsg)}`;
+        waLink.target = "_blank";
+        waLink.rel = "noopener";
+        waLink.className = "btn btn-primary btn-sm";
+        waLink.style.textDecoration = "none";
+        waLink.textContent = "Invite";
+
+        actions.append(smsLink, waLink);
+      }
+
+      row.append(info, actions);
+      el.contactsResultsList.appendChild(row);
+    });
+  }
+
+  function checkAndConnectContacts(list) {
+    socket.emit("contacts:check", { contacts: list, autoConnect: true }, (res) => {
+      if (!res?.ok) return showToast("Contacts check fail hua.");
+      if (Array.isArray(res.contacts)) {
+        state.contacts = res.contacts;
+        renderChatsList();
+        renderContactsTab();
+      }
+      renderContactResults(res.results || []);
+    });
+  }
+
+  el.headerContactsBtn.addEventListener("click", () => (el.contactsModal.hidden = false));
+  el.openContactsBtn.addEventListener("click", () => (el.contactsModal.hidden = false));
+  el.contactsCloseBtn.addEventListener("click", () => (el.contactsModal.hidden = true));
+
+  el.pickContactsBtn.addEventListener("click", async () => {
+    if ("contacts" in navigator && "ContactsManager" in window) {
+      try {
+        const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
+        const normalized = [];
+        for (const c of picked || []) {
+          const name = (c.name && c.name[0]) || "Contact";
+          for (const tel of c.tel || []) normalized.push({ name, phone: tel });
+        }
+        if (normalized.length > 0) checkAndConnectContacts(normalized);
+        else showToast("Koi number select nahi hua.");
+      } catch {
+        showToast("Contact access cancel ho gaya.");
+      }
+    } else {
+      showToast("Niche 10-digit mobile number likh kar Check dabayein.");
+      el.manualPhoneInput.focus();
+    }
+  });
+
+  el.manualPhoneForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const raw = el.manualPhoneInput.value.trim();
+    if (!raw) return;
+    checkAndConnectContacts([{ name: raw, phone: raw }]);
+    el.manualPhoneInput.value = "";
+  });
+
+  // ===== CREATE GROUP MODAL =====
+  function openCreateGroupModal() {
+    el.groupNameInput.value = "";
+    el.groupMembersChecklist.innerHTML = "";
+    const others = state.contacts.filter((c) => c.phone && c.phone !== state.self?.phone);
+    if (!others.length) {
+      el.groupMembersChecklist.textContent = "Pehle kuch contacts add/connect karein (Contacts button se).";
+    } else {
+      others.forEach((c) => {
+        const row = document.createElement("label");
+        row.className = "expense-row";
+        row.style.cursor = "pointer";
+        const left = document.createElement("div");
+        left.textContent = `${c.name} (${c.phone})`;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = c.phone;
+        row.append(left, cb);
+        el.groupMembersChecklist.appendChild(row);
+      });
+    }
+    el.groupModal.hidden = false;
+  }
+
+  el.newGroupBtn.addEventListener("click", openCreateGroupModal);
+  el.tabNewGroupBtn.addEventListener("click", openCreateGroupModal);
+  el.groupCloseBtn.addEventListener("click", () => (el.groupModal.hidden = true));
+  el.groupCancelBtn.addEventListener("click", () => (el.groupModal.hidden = true));
+  el.groupSubmitBtn.addEventListener("click", () => {
+    const name = el.groupNameInput.value.trim();
+    const memberPhones = Array.from(el.groupMembersChecklist.querySelectorAll("input:checked")).map((i) => i.value);
+    socket.emit("group:create", { name, memberPhones }, (res) => {
+      if (!res?.ok) return showToast(res?.error || "Group nahi bana.");
+      el.groupModal.hidden = true;
+      upsertGroup(res.group);
+      openGroupChat(res.group);
+    });
+  });
+
+  el.chatAddMemberBtn.addEventListener("click", () => {
+    if (state.activeChat?.targetType !== "group") return;
+    const raw = window.prompt("Friend ka 10-digit mobile number daalein:");
+    if (!raw) return;
+    socket.emit(
+      "group:add-member",
+      { groupId: state.activeChat.targetId, phone: raw.trim() },
+      (res) => {
+        if (!res?.ok) return showToast(res?.error || "Add nahi ho paaya.");
+        upsertGroup(res.group);
+        el.convBarSub.textContent = `${res.group.members.length} members`;
+        showToast("Member add ho gaya!");
+      }
+    );
+  });
+
+  function upsertGroup(grp) {
+    if (!grp?.id) return;
+    const idx = state.groups.findIndex((g) => g.id === grp.id);
+    if (idx >= 0) state.groups[idx] = grp;
+    else state.groups.unshift(grp);
+    renderChatsList();
+  }
+
   // ===== POLLS, GALLERY, STARRED, EXPENSES =====
   el.openPollBtn.addEventListener("click", () => (el.pollModal.hidden = false));
   el.pollCancelBtn.addEventListener("click", () => (el.pollModal.hidden = true));
   el.pollSubmitBtn.addEventListener("click", () => {
+    if (state.activeChat?.targetType !== "group") return;
     const question = el.pollQuestion.value.trim();
-    const options = [el.pollOpt1.value, el.pollOpt2.value, el.pollOpt3.value, el.pollOpt4.value].map((x) => x.trim()).filter(Boolean);
-    socket.emit("chat:create-poll", { question, options }, (res) => {
-      if (!res?.ok) return showToast(res?.error || "Poll error");
-      el.pollQuestion.value = el.pollOpt1.value = el.pollOpt2.value = el.pollOpt3.value = el.pollOpt4.value = "";
-      el.pollModal.hidden = true;
-    });
+    const options = [el.pollOpt1.value, el.pollOpt2.value, el.pollOpt3.value, el.pollOpt4.value]
+      .map((x) => x.trim())
+      .filter(Boolean);
+    socket.emit(
+      "chat:create-poll",
+      { targetType: "group", targetId: state.activeChat.targetId, question, options },
+      (res) => {
+        if (!res?.ok) return showToast(res?.error || "Poll error");
+        el.pollQuestion.value = el.pollOpt1.value = el.pollOpt2.value = el.pollOpt3.value = el.pollOpt4.value = "";
+        el.pollModal.hidden = true;
+      }
+    );
   });
 
   el.openGalleryBtn.addEventListener("click", () => {
@@ -1290,9 +1494,8 @@
     el.infoModalTitle.textContent = "⭐ Starred Messages";
     el.infoModalBody.innerHTML = "";
     const starred = getActiveMessages().filter((m) => state.starredIds.has(m.id) && !m.deleted);
-    if (!starred.length) {
-      el.infoModalBody.textContent = "Koi starred message nahi hai.";
-    } else {
+    if (!starred.length) el.infoModalBody.textContent = "Koi starred message nahi hai.";
+    else {
       starred.forEach((m) => {
         const div = document.createElement("div");
         div.className = "expense-row";
@@ -1305,159 +1508,36 @@
 
   el.infoModalClose.addEventListener("click", () => (el.infoModal.hidden = true));
 
-  // Expenses / Split Bill
   function renderExpenses() {
     el.expenseList.innerHTML = "";
     const total = state.expenses.reduce((s, e) => s + Number(e.amount || 0), 0);
-    const peopleCount = Math.max(1, state.members.length);
+    const peopleCount = Math.max(1, state.contacts.length);
     const perPerson = total / peopleCount;
-    el.expenseSummary.textContent = `Total Kharcha: ₹${total.toFixed(2)} • ${peopleCount} friends • Har kisi ka hissa: ₹${perPerson.toFixed(2)}`;
+    el.expenseSummary.textContent = `Total Kharcha: ₹${total.toFixed(2)} • ${peopleCount} log • Har kisi ka hissa: ₹${perPerson.toFixed(2)}`;
 
     if (!state.expenses.length) {
       el.expenseList.textContent = "Abhi koi kharcha add nahi hua.";
       return;
     }
-    state.expenses.slice().reverse().forEach((e) => {
-      const row = document.createElement("div");
-      row.className = "expense-row";
-      const txt = document.createElement("div");
-      txt.innerHTML = `<strong></strong><div style="font-size:0.74rem;color:#64748b"></div>`;
-      txt.querySelector("strong").textContent = `${e.title} — ₹${Number(e.amount).toFixed(2)}`;
-      txt.querySelector("div").textContent = `Paid by ${e.paidBy} • ${formatAgo(e.timestamp)}`;
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "icon-btn danger";
-      del.textContent = "✕";
-      del.addEventListener("click", () => socket.emit("expense:delete", { id: e.id }));
-      row.append(txt, del);
-      el.expenseList.appendChild(row);
-    });
+    state.expenses
+      .slice()
+      .reverse()
+      .forEach((e) => {
+        const row = document.createElement("div");
+        row.className = "expense-row";
+        const txt = document.createElement("div");
+        txt.innerHTML = `<strong></strong><div style="font-size:0.74rem;color:#64748b"></div>`;
+        txt.querySelector("strong").textContent = `${e.title} — ₹${Number(e.amount).toFixed(2)}`;
+        txt.querySelector("div").textContent = `Paid by ${e.paidBy} • ${formatAgo(e.timestamp)}`;
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "icon-btn danger";
+        del.textContent = "✕";
+        del.addEventListener("click", () => socket.emit("expense:delete", { id: e.id }));
+        row.append(txt, del);
+        el.expenseList.appendChild(row);
+      });
   }
-
-  // ===== PHONE CONTACTS & INVITE (SMS / WHATSAPP) =====
-  function buildInviteMessage() {
-    const url = `${window.location.origin}/?room=${encodeURIComponent(state.roomCode)}`;
-    return `Rathore app download/join karo! Hum sab yahan chat aur live location share kar rahe hain.\nRoom Code: ${state.roomCode}\nLink: ${url}`;
-  }
-
-  function renderContactResults(results) {
-    el.contactsResultsList.innerHTML = "";
-    if (!results || !results.length) {
-      el.contactsResultsList.textContent = "Koi contact nahi mila.";
-      return;
-    }
-
-    const inviteMsg = buildInviteMessage();
-    results.forEach((item) => {
-      const row = document.createElement("div");
-      row.className = "expense-row";
-
-      const info = document.createElement("div");
-      info.style.minWidth = "0";
-      const title = document.createElement("strong");
-      title.textContent = item.name || item.rawPhone;
-      const sub = document.createElement("div");
-      sub.style.fontSize = "0.74rem";
-      sub.style.color = item.registered ? "#15803d" : "#64748b";
-      sub.textContent = item.registered
-        ? `${item.phone || item.rawPhone} • Rathore par hain ✅`
-        : `${item.rawPhone || item.phone} • App nahi hai`;
-      info.append(title, sub);
-
-      const actions = document.createElement("div");
-      actions.className = "friend-actions";
-
-      if (item.registered && item.member && item.member.deviceId !== state.deviceId) {
-        const chatBtn = document.createElement("button");
-        chatBtn.type = "button";
-        chatBtn.className = "btn btn-primary btn-sm";
-        chatBtn.textContent = "Chat";
-        chatBtn.addEventListener("click", () => {
-          el.contactsModal.hidden = true;
-          openDmChat(item.member);
-        });
-        actions.appendChild(chatBtn);
-      } else if (item.phone) {
-        const smsLink = document.createElement("a");
-        smsLink.href = `sms:${encodeURIComponent(item.phone)}?body=${encodeURIComponent(inviteMsg)}`;
-        smsLink.className = "btn btn-secondary btn-sm";
-        smsLink.style.textDecoration = "none";
-        smsLink.textContent = "SMS";
-
-        const waNum = item.phone.length === 10 ? `91${item.phone}` : item.phone;
-        const waLink = document.createElement("a");
-        waLink.href = `https://wa.me/${waNum}?text=${encodeURIComponent(inviteMsg)}`;
-        waLink.target = "_blank";
-        waLink.rel = "noopener";
-        waLink.className = "btn btn-primary btn-sm";
-        waLink.style.textDecoration = "none";
-        waLink.textContent = "Invite";
-
-        actions.append(smsLink, waLink);
-      }
-
-      row.append(info, actions);
-      el.contactsResultsList.appendChild(row);
-    });
-  }
-
-  function checkAndDisplayContacts(list) {
-    socket.emit("contacts:check", { contacts: list }, (res) => {
-      if (!res?.ok) return showToast("Contacts check fail hua.");
-      renderContactResults(res.results || []);
-    });
-  }
-
-  el.openContactsBtn.addEventListener("click", () => {
-    el.contactsModal.hidden = false;
-  });
-  el.contactsCloseBtn.addEventListener("click", () => {
-    el.contactsModal.hidden = true;
-  });
-
-  el.saveMyPhoneBtn.addEventListener("click", () => {
-    const current = localStorage.getItem("yaarimap_phone") || "";
-    const entered = window.prompt("Apna 10-digit mobile number daalein:", current);
-    if (entered === null) return;
-    socket.emit("member:set-phone", { phone: entered.trim() }, (res) => {
-      if (!res?.ok) return showToast(res?.error || "Valid number daalein.");
-      localStorage.setItem("yaarimap_phone", res.phone);
-      showToast(`Mobile number saved: ${res.phone}`);
-    });
-  });
-
-  el.pickContactsBtn.addEventListener("click", async () => {
-    if ("contacts" in navigator && "ContactsManager" in window) {
-      try {
-        const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
-        const normalized = [];
-        for (const c of picked || []) {
-          const name = (c.name && c.name[0]) || "Contact";
-          for (const tel of c.tel || []) {
-            normalized.push({ name, phone: tel });
-          }
-        }
-        if (normalized.length > 0) {
-          checkAndDisplayContacts(normalized);
-        } else {
-          showToast("Koi number select nahi hua.");
-        }
-      } catch {
-        showToast("Contact access cancel ya deny ho gaya.");
-      }
-    } else {
-      showToast("Niche number type karke Check dabayein (is WebView mein picker unsupported hai).");
-      el.manualPhoneInput.focus();
-    }
-  });
-
-  el.manualPhoneForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const raw = el.manualPhoneInput.value.trim();
-    if (!raw) return;
-    checkAndDisplayContacts([{ name: raw, phone: raw }]);
-    el.manualPhoneInput.value = "";
-  });
 
   el.openExpensesBtn.addEventListener("click", () => {
     renderExpenses();
@@ -1477,13 +1557,10 @@
     );
   });
 
-  // ===== MEMBERS & MAP =====
-  function renderMembers() {
-    const onlineMembers = state.members.filter((m) => m.online);
-    el.onlineCount.textContent = `${onlineMembers.length}/${state.maxSize} online`;
-
+  // ===== CONTACTS TAB & MAP =====
+  function renderContactsTab() {
     el.friendsList.innerHTML = "";
-    state.members.forEach((m) => {
+    state.contacts.forEach((c) => {
       const card = document.createElement("div");
       card.className = "friend-card";
       const info = document.createElement("div");
@@ -1491,23 +1568,22 @@
 
       const av = document.createElement("div");
       av.className = "avatar";
-      av.style.background = m.color || "#3b82f6";
-      av.textContent = getInitials(m.name);
+      av.style.background = c.color || "#3b82f6";
+      av.textContent = getInitials(c.name);
 
       const tw = document.createElement("div");
       const nd = document.createElement("div");
       nd.className = "friend-name";
-      nd.textContent = m.deviceId === state.deviceId ? `${m.name} (Aap)` : m.name;
+      nd.textContent = c.phone === state.self?.phone ? `${c.name} (Aap)` : `${c.name} (${c.phone})`;
 
       const sd = document.createElement("div");
-      sd.className = `friend-status${m.sharingLocation ? " sharing" : ""}`;
-      const parts = [];
-      parts.push(m.online ? "Online" : m.lastSeen ? `Last seen ${formatAgo(m.lastSeen)}` : "Offline");
-      if (typeof m.battery === "number") parts.push(`🔋${m.battery}%`);
-      if (m.sharingLocation && m.location) {
-        const d = formatDistance(m.location.lat, m.location.lng);
-        if (d) parts.push(d);
-        const sp = formatSpeed(m.location.speed);
+      sd.className = `friend-status${c.sharingLocation ? " sharing" : ""}`;
+      const parts = [c.online ? "Online" : c.lastSeen ? `Last seen ${formatAgo(c.lastSeen)}` : "Offline"];
+      if (typeof c.battery === "number") parts.push(`🔋${c.battery}%`);
+      if (c.sharingLocation && c.location) {
+        const d = formatDistance(c.location.lat, c.location.lng);
+        if (d && c.phone !== state.self?.phone) parts.push(d);
+        const sp = formatSpeed(c.location.speed);
         if (sp) parts.push(sp);
       }
       sd.textContent = parts.join(" • ");
@@ -1517,40 +1593,40 @@
 
       const actions = document.createElement("div");
       actions.className = "friend-actions";
-      if (m.deviceId && m.deviceId !== state.deviceId) {
+      if (c.phone !== state.self?.phone) {
         const chatBtn = document.createElement("button");
         chatBtn.type = "button";
         chatBtn.className = "btn btn-primary btn-sm";
         chatBtn.textContent = "Chat";
-        chatBtn.addEventListener("click", () => openDmChat(m));
+        chatBtn.addEventListener("click", () => openDmChat(c));
         actions.appendChild(chatBtn);
       }
-      if (m.sharingLocation && m.location) {
-        const viewBtn = document.createElement("button");
-        viewBtn.type = "button";
-        viewBtn.className = "btn btn-secondary btn-sm";
-        viewBtn.textContent = "Map";
-        viewBtn.addEventListener("click", () => focusMember(m));
-        actions.appendChild(viewBtn);
+      if (c.sharingLocation && c.location) {
+        const mapBtn = document.createElement("button");
+        mapBtn.type = "button";
+        mapBtn.className = "btn btn-secondary btn-sm";
+        mapBtn.textContent = "Map";
+        mapBtn.addEventListener("click", () => focusContact(c));
+        actions.appendChild(mapBtn);
       }
       if (actions.children.length) card.appendChild(actions);
       el.friendsList.appendChild(card);
     });
 
     el.mapFriendsStrip.innerHTML = "";
-    onlineMembers.forEach((m) => {
+    state.contacts.forEach((c) => {
       const chip = document.createElement("button");
       chip.type = "button";
-      chip.className = `strip-chip${m.sharingLocation ? "" : " offline"}`;
+      chip.className = `strip-chip${c.sharingLocation ? "" : " offline"}`;
       const dot = document.createElement("span");
       dot.className = "chip-dot";
-      dot.style.background = m.sharingLocation ? m.color : "#94a3b8";
+      dot.style.background = c.sharingLocation ? c.color : "#94a3b8";
       const lbl = document.createElement("span");
-      lbl.textContent = m.deviceId === state.deviceId ? "Aap" : m.name;
+      lbl.textContent = c.phone === state.self?.phone ? "Aap" : c.name;
       chip.append(dot, lbl);
       chip.addEventListener("click", () => {
-        if (m.sharingLocation && m.location) focusMember(m);
-        else showToast(`${m.name} ki live location OFF hai.`);
+        if (c.sharingLocation && c.location) focusContact(c);
+        else showToast(`${c.name} ki live location OFF hai.`);
       });
       el.mapFriendsStrip.appendChild(chip);
     });
@@ -1587,12 +1663,9 @@
 
   el.meetupBtn.addEventListener("click", () => {
     if (!state.lastCoords) return showToast("Pehle apni location ON karein.");
-    const title = window.prompt("Meetup spot ka naam (e.g. Tea Stall / Ground):", state.meetupSpot?.title || "Meetup Spot");
+    const title = window.prompt("Meetup spot ka naam:", state.meetupSpot?.title || "Meetup Spot");
     if (title === null) return;
-    if (title.trim() === "") {
-      socket.emit("meetup:set", { clear: true });
-      return;
-    }
+    if (title.trim() === "") return socket.emit("meetup:set", { clear: true });
     socket.emit("meetup:set", { lat: state.lastCoords.lat, lng: state.lastCoords.lng, title: title.trim() });
   });
 
@@ -1606,54 +1679,54 @@
         if (!state.sharingLocation) startLocationSharing(false);
         state.locationTimerId = setTimeout(() => {
           stopLocationSharing(true, true);
-          showToast("Location timer khatam — Loc OFF ho gayi.");
+          showToast("Location timer khatam — Loc OFF.");
         }, mins * 60 * 1000);
         showToast(`Location ${mins >= 60 ? mins / 60 + " ghante" : mins + " min"} baad OFF hogi.`);
       }
     });
   });
 
-  function createAvatarIcon(member) {
-    const safeColor = /^#[0-9a-fA-F]{6}$/.test(member.color) ? member.color : "#2563eb";
+  function createAvatarIcon(c) {
+    const safeColor = /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : "#2563eb";
     const wrapper = document.createElement("div");
     wrapper.className = "custom-marker";
     const badge = document.createElement("div");
     badge.className = "marker-badge";
     badge.style.background = safeColor;
-    badge.textContent = getInitials(member.name);
+    badge.textContent = getInitials(c.name);
     const label = document.createElement("div");
     label.className = "marker-label";
-    const bat = typeof member.battery === "number" ? ` ${member.battery}%` : "";
-    label.textContent = `${member.deviceId === state.deviceId ? "Aap" : member.name.slice(0, 10)}${bat}`;
+    const bat = typeof c.battery === "number" ? ` ${c.battery}%` : "";
+    label.textContent = `${c.phone === state.self?.phone ? "Aap" : c.name.slice(0, 10)}${bat}`;
     wrapper.append(badge, label);
     return L.divIcon({ html: wrapper.outerHTML, className: "", iconSize: [0, 0], iconAnchor: [0, 0] });
   }
 
   function updateMapMarkers() {
     if (!state.map) return;
-    const activeIds = new Set();
+    const activePhones = new Set();
     let count = 0;
 
-    state.members.forEach((m) => {
-      if (!m.sharingLocation || !m.location) return;
+    state.contacts.forEach((c) => {
+      if (!c.sharingLocation || !c.location) return;
       count++;
-      activeIds.add(m.deviceId);
+      activePhones.add(c.phone);
 
-      const latlng = [m.location.lat, m.location.lng];
+      const latlng = [c.location.lat, c.location.lng];
       const popupEl = document.createElement("div");
       const title = document.createElement("strong");
-      title.textContent = m.deviceId === state.deviceId ? `${m.name} (Aap)` : m.name;
+      title.textContent = c.phone === state.self?.phone ? `${c.name} (Aap)` : c.name;
       const meta = document.createElement("div");
       meta.style.fontSize = "12px";
-      const dist = m.deviceId !== state.deviceId ? formatDistance(m.location.lat, m.location.lng) : "";
-      const bat = typeof m.battery === "number" ? ` • 🔋${m.battery}%` : "";
-      const spd = formatSpeed(m.location.speed);
-      meta.textContent = `${formatAgo(m.location.updatedAt)}${dist ? " • " + dist : ""}${bat}${spd ? " • " + spd : ""}`;
+      const dist = c.phone !== state.self?.phone ? formatDistance(c.location.lat, c.location.lng) : "";
+      const bat = typeof c.battery === "number" ? ` • 🔋${c.battery}%` : "";
+      const spd = formatSpeed(c.location.speed);
+      meta.textContent = `${formatAgo(c.location.updatedAt)}${dist ? " • " + dist : ""}${bat}${spd ? " • " + spd : ""}`;
       popupEl.append(title, meta);
 
-      if (m.deviceId !== state.deviceId) {
+      if (c.phone !== state.self?.phone) {
         const dir = document.createElement("a");
-        dir.href = `https://www.google.com/maps/dir/?api=1&destination=${m.location.lat},${m.location.lng}`;
+        dir.href = `https://www.google.com/maps/dir/?api=1&destination=${c.location.lat},${c.location.lng}`;
         dir.target = "_blank";
         dir.rel = "noopener";
         dir.style.display = "inline-block";
@@ -1662,20 +1735,20 @@
         popupEl.appendChild(dir);
       }
 
-      if (state.markers.has(m.deviceId)) {
-        const mk = state.markers.get(m.deviceId);
+      if (state.markers.has(c.phone)) {
+        const mk = state.markers.get(c.phone);
         mk.setLatLng(latlng);
         mk.setPopupContent(popupEl);
       } else {
-        const mk = L.marker(latlng, { icon: createAvatarIcon(m) }).bindPopup(popupEl).addTo(state.map);
-        state.markers.set(m.deviceId, mk);
+        const mk = L.marker(latlng, { icon: createAvatarIcon(c) }).bindPopup(popupEl).addTo(state.map);
+        state.markers.set(c.phone, mk);
       }
     });
 
-    Array.from(state.markers.entries()).forEach(([id, mk]) => {
-      if (!activeIds.has(id)) {
+    Array.from(state.markers.entries()).forEach(([phone, mk]) => {
+      if (!activePhones.has(phone)) {
         state.map.removeLayer(mk);
-        state.markers.delete(id);
+        state.markers.delete(phone);
       }
     });
 
@@ -1708,14 +1781,14 @@
     else state.map.fitBounds(L.featureGroup(markers).getBounds().pad(0.28), { animate: true });
   }
 
-  function focusMember(member) {
-    if (!member?.location) return;
+  function focusContact(c) {
+    if (!c?.location) return;
     switchTab("map");
     setTimeout(() => {
       ensureMap();
       state.map.invalidateSize();
-      state.map.setView([member.location.lat, member.location.lng], 16, { animate: true });
-      state.markers.get(member.deviceId)?.openPopup();
+      state.map.setView([c.location.lat, c.location.lng], 16, { animate: true });
+      state.markers.get(c.phone)?.openPopup();
     }, 100);
   }
 
@@ -1752,14 +1825,14 @@
 
   async function maybeAutoResumeLocation() {
     if (state.sharingLocation || !navigator.geolocation) return;
-    if (localStorage.getItem("yaarimap_loc_on") !== "1") return;
-    let granted = localStorage.getItem("yaarimap_loc_granted") === "1";
+    if (localStorage.getItem("rathore_loc_on") !== "1") return;
+    let granted = localStorage.getItem("rathore_loc_granted") === "1";
     if (navigator.permissions?.query) {
       try {
         const perm = await navigator.permissions.query({ name: "geolocation" });
         if (perm.state === "granted") {
           granted = true;
-          localStorage.setItem("yaarimap_loc_granted", "1");
+          localStorage.setItem("rathore_loc_granted", "1");
         } else if (perm.state === "denied") return;
       } catch {}
     }
@@ -1770,13 +1843,13 @@
     if (!navigator.geolocation) return !silent && showToast("GPS support nahi hai.");
     if (state.watchId !== null) return;
     state.sharingLocation = true;
-    localStorage.setItem("yaarimap_loc_on", "1");
+    localStorage.setItem("rathore_loc_on", "1");
     updateLocationToggleUI();
     if (!silent) showToast("Live location ON ho rahi hai...");
 
     state.watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        localStorage.setItem("yaarimap_loc_granted", "1");
+        localStorage.setItem("rathore_loc_granted", "1");
         const coords = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
@@ -1788,8 +1861,8 @@
       },
       (err) => {
         if (err.code === 1) {
-          localStorage.removeItem("yaarimap_loc_granted");
-          localStorage.setItem("yaarimap_loc_on", "0");
+          localStorage.removeItem("rathore_loc_granted");
+          localStorage.setItem("rathore_loc_on", "0");
         }
         stopLocationSharing(true, err.code === 1);
       },
@@ -1805,7 +1878,7 @@
     }
     const wasSharing = state.sharingLocation;
     state.sharingLocation = false;
-    if (userTurnedOff) localStorage.setItem("yaarimap_loc_on", "0");
+    if (userTurnedOff) localStorage.setItem("rathore_loc_on", "0");
     updateLocationToggleUI();
     if (emitStop && wasSharing) {
       socket.emit("location:stop");
@@ -1813,57 +1886,30 @@
     }
   }
 
-  function emitLocationPin(coords) {
-    if (state.activeDmPeer) {
-      socket.emit("dm:share-location-pin", { ...coords, peerDeviceId: state.activeDmPeer.deviceId });
-    } else {
-      socket.emit("chat:share-location-pin", coords);
-    }
-  }
-
   function sendOneTapLocationPin() {
-    if (state.lastCoords) return emitLocationPin(state.lastCoords);
+    if (!state.activeChat) return;
+    const emitPin = (coords) => {
+      socket.emit("chat:share-location-pin", {
+        targetType: state.activeChat.targetType,
+        targetId: state.activeChat.targetId,
+        ...coords,
+      });
+    };
+    if (state.lastCoords) return emitPin(state.lastCoords);
     if (!navigator.geolocation) return showToast("Location support nahi hai.");
     showToast("Current location nikal rahe hain...");
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
         state.lastCoords = coords;
-        emitLocationPin(coords);
+        emitPin(coords);
       },
       () => showToast("Location access allow karein."),
       { enableHighAccuracy: true, timeout: 12000 }
     );
   }
 
-  // ===== WEBRTC CALLS (with Ringtone & Flip Camera) =====
-  function updateActiveCallBanner(callState) {
-    state.activeCallState = callState;
-    if (!callState || state.inCall) {
-      stopRingtone();
-      el.activeCallBanner.hidden = true;
-      return;
-    }
-    const callKey = `${callState.startedBy}_${callState.mode}`;
-    if (state.ignoredCallKey === callKey) {
-      el.activeCallBanner.hidden = true;
-      return;
-    }
-    const count = callState.participants?.length || 0;
-    const typeLabel = callState.mode === "video" ? "Video Call" : "Audio Call";
-    el.activeCallText.textContent = `📞 ${callState.startedByName} ki ${typeLabel} (${count})`;
-    el.activeCallBanner.hidden = false;
-    startRingtone();
-  }
-
-  el.declineCallBtn.addEventListener("click", () => {
-    if (state.activeCallState) {
-      state.ignoredCallKey = `${state.activeCallState.startedBy}_${state.activeCallState.mode}`;
-    }
-    stopRingtone();
-    el.activeCallBanner.hidden = true;
-  });
-
+  // ===== WEBRTC CALLS (No "call chal rhi hai" banner!) =====
   function renderCallGrid() {
     el.callGrid.innerHTML = "";
     el.callGrid.appendChild(
@@ -1874,7 +1920,7 @@
       el.callGrid.appendChild(createCallTile(id, peer.name, peer.color, peer.stream, hasVideo, false));
     });
     const total = 1 + state.peers.size;
-    el.callSubtitle.textContent = `${total} participant${total === 1 ? "" : "s"}`;
+    el.callSubtitle.textContent = `${total} connected`;
   }
 
   function createCallTile(id, name, color, stream, showVideo, isLocal) {
@@ -1940,9 +1986,10 @@
   }
 
   async function startOrJoinCall(mode) {
+    if (!state.activeChat) return showToast("Pehle koi chat kholein.");
     if (!navigator.mediaDevices?.getUserMedia) return showToast("Calling supported nahi hai.");
     if (state.inCall) return;
-    stopRingtone();
+
     const wantVideo = mode === "video";
     try {
       state.localStream = await navigator.mediaDevices.getUserMedia({
@@ -1956,25 +2003,29 @@
     state.callMode = mode;
     state.micMuted = false;
     state.camEnabled = wantVideo;
-    el.callTitle.textContent = wantVideo ? "Group Video Call" : "Group Audio Call";
+    el.callTitle.textContent = state.activeChat.name;
     el.callOverlay.hidden = false;
-    el.activeCallBanner.hidden = true;
     updateCallControlLabels();
     renderCallGrid();
 
-    socket.emit("call:join", { mode }, async (res) => {
-      if (!res?.ok) {
-        showToast(res?.error || "Call join fail");
-        return endCall();
+    socket.emit(
+      "call:join",
+      { targetType: state.activeChat.targetType, targetId: state.activeChat.targetId, mode },
+      async (res) => {
+        if (!res?.ok) {
+          showToast(res?.error || "Call fail");
+          return endCall();
+        }
+        state.activeCallKey = res.callKey;
+        for (const peer of res.peers || []) {
+          const pc = createPeerConnection(peer);
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          socket.emit("call:signal", { to: peer.id, signal: { type: "offer", sdp: pc.localDescription } });
+        }
+        renderCallGrid();
       }
-      for (const peer of res.peers || []) {
-        const pc = createPeerConnection(peer);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        socket.emit("call:signal", { to: peer.id, signal: { type: "offer", sdp: pc.localDescription } });
-      }
-      renderCallGrid();
-    });
+    );
   }
 
   async function flipCamera() {
@@ -1983,8 +2034,7 @@
     try {
       const newStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: state.facingMode } });
       const newTrack = newStream.getVideoTracks()[0];
-      const oldTracks = state.localStream.getVideoTracks();
-      oldTracks.forEach((t) => {
+      state.localStream.getVideoTracks().forEach((t) => {
         state.localStream.removeTrack(t);
         t.stop();
       });
@@ -2003,7 +2053,6 @@
   }
 
   function endCall() {
-    stopRingtone();
     if (state.inCall) socket.emit("call:leave");
     state.peers.forEach((e) => { try { e.pc.close(); } catch {} });
     state.peers.clear();
@@ -2012,24 +2061,24 @@
       state.localStream = null;
     }
     state.inCall = false;
+    state.activeCallKey = null;
     state.camEnabled = false;
     el.callOverlay.hidden = true;
-    updateActiveCallBanner(state.activeCallState);
   }
 
-  // ===== INVITE =====
-  async function copyInviteLink() {
-    if (!state.roomCode) return;
-    const url = `${window.location.origin}/?room=${encodeURIComponent(state.roomCode)}`;
+  // ===== SHARE APP LINK =====
+  async function shareAppLink() {
+    const url = window.location.origin;
+    const text = buildInviteMessage();
     try {
       if (navigator.share) {
-        await navigator.share({ title: "Rathore Invite", text: `Room Code: ${state.roomCode}\n${url}` });
+        await navigator.share({ title: "Rathore App", text });
         return;
       }
     } catch {}
     try {
       await navigator.clipboard.writeText(url);
-      showToast("Invite link copy ho gaya!");
+      showToast("App link copy ho gaya!");
     } catch {
       window.prompt("Link copy karein:", url);
     }
@@ -2042,7 +2091,7 @@
     renderChatsList();
   });
   el.convBackBtn.addEventListener("click", () => {
-    state.activeDmPeer = null;
+    state.activeChat = null;
     switchTab("chats");
   });
   el.chatSearchToggleBtn.addEventListener("click", () => {
@@ -2066,7 +2115,6 @@
   });
   el.audioCallBtn.addEventListener("click", () => startOrJoinCall("audio"));
   el.videoCallBtn.addEventListener("click", () => startOrJoinCall("video"));
-  el.joinActiveCallBtn.addEventListener("click", () => startOrJoinCall(state.activeCallState?.mode || "audio"));
   el.toggleMicBtn.addEventListener("click", () => {
     if (!state.localStream) return;
     state.micMuted = !state.micMuted;
@@ -2094,140 +2142,193 @@
   el.cameraInput.addEventListener("change", () => el.cameraInput.files?.[0] && handleMediaFile(el.cameraInput.files[0]));
   el.voiceRecordBtn.addEventListener("click", toggleVoiceRecord);
 
-  el.leaveRoomBtn.addEventListener("click", leaveRoom);
-  el.copyInviteBtn.addEventListener("click", copyInviteLink);
-  el.friendsInviteBtn.addEventListener("click", copyInviteLink);
+  el.leaveRoomBtn.addEventListener("click", logoutAccount);
+  el.friendsInviteBtn.addEventListener("click", shareAppLink);
   el.sendPinBtn.addEventListener("click", sendOneTapLocationPin);
   el.fitAllBtn.addEventListener("click", () => fitAllLocations());
 
   el.chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (!state.activeChat) return;
     const text = el.chatInput.value.trim();
     if (!text) return;
 
     if (state.editingMsg) {
       socket.emit("chat:edit", {
+        targetType: state.activeChat.targetType,
+        targetId: state.activeChat.targetId,
         msgId: state.editingMsg.id,
         text,
-        peerDeviceId: state.activeDmPeer?.deviceId || null,
       });
       el.chatInput.value = "";
       clearReply();
       return;
     }
 
-    if (state.activeDmPeer) {
-      socket.emit("dm:send", { peerDeviceId: state.activeDmPeer.deviceId, text, replyTo: state.replyTo });
-    } else {
-      socket.emit("chat:send", { text, replyTo: state.replyTo });
-    }
+    socket.emit("chat:send", {
+      targetType: state.activeChat.targetType,
+      targetId: state.activeChat.targetId,
+      text,
+      replyTo: state.replyTo,
+    });
     el.chatInput.value = "";
     clearReply();
-    socket.emit("chat:typing", false);
+    socket.emit("chat:typing", {
+      targetType: state.activeChat.targetType,
+      targetId: state.activeChat.targetId,
+      isTyping: false,
+    });
   });
 
   el.chatInput.addEventListener("input", () => {
-    socket.emit("chat:typing", el.chatInput.value.trim().length > 0);
+    if (!state.activeChat) return;
+    const chat = state.activeChat;
+    socket.emit("chat:typing", {
+      targetType: chat.targetType,
+      targetId: chat.targetId,
+      isTyping: el.chatInput.value.trim().length > 0,
+    });
     clearTimeout(state.typingTimer);
-    state.typingTimer = setTimeout(() => socket.emit("chat:typing", false), 1800);
+    state.typingTimer = setTimeout(() => {
+      socket.emit("chat:typing", { targetType: chat.targetType, targetId: chat.targetId, isTyping: false });
+    }, 1800);
   });
 
   // ===== SOCKET EVENTS =====
   socket.on("connect", () => {
     el.connectionDot.classList.add("online");
-    if (localStorage.getItem("yaarimap_joined") === "1") {
-      const name = localStorage.getItem("yaarimap_name") || state.self?.name || "";
-      const room = localStorage.getItem("yaarimap_room") || state.roomCode || "";
-      if (name && room) joinRoom(name, room, true);
+    if (localStorage.getItem("rathore_logged_in") === "1") {
+      const name = localStorage.getItem("rathore_name") || state.self?.name || "";
+      const phone = localStorage.getItem("rathore_phone") || state.self?.phone || "";
+      if (name && sanitizePhone(phone)) loginWithPhone(name, phone, true);
     }
   });
   socket.on("disconnect", () => el.connectionDot.classList.remove("online"));
 
-  socket.on("chat:message", (msg) => {
-    state.groupMessages.push(msg);
-    if (state.groupMessages.length > 5000) state.groupMessages.splice(0, state.groupMessages.length - 5000);
-    saveRoomBackup();
+  socket.on("user:presence", (userPub) => {
+    if (!userPub?.phone) return;
+    const idx = state.contacts.findIndex((c) => c.phone === userPub.phone);
+    if (idx >= 0) state.contacts[idx] = userPub;
+    else state.contacts.push(userPub);
 
-    const viewingGroup = state.activeTab === "chat" && !state.activeDmPeer;
-    if (viewingGroup) {
-      appendMessage(msg);
-      scrollChatToBottom(msg.senderDeviceId === state.deviceId);
-      if (msg.senderDeviceId !== state.deviceId) socket.emit("chat:mark-read", { peerDeviceId: null });
-    } else if (msg.type !== "system" && msg.senderDeviceId !== state.deviceId) {
-      state.unreadGroup++;
-      updateUnreadBadge();
-      playChime();
+    if (state.activeChat?.targetType === "dm" && state.activeChat.targetId === userPub.phone) {
+      el.convBarSub.textContent = userPub.online ? "Online" : userPub.lastSeen ? `Last seen ${formatAgo(userPub.lastSeen)}` : userPub.phone;
     }
     if (state.activeTab === "chats") renderChatsList();
+    if (state.activeTab === "friends" || state.map) renderContactsTab();
   });
 
-  socket.on("dm:message", (msg) => {
-    const otherId = msg.senderDeviceId === state.deviceId ? msg.recipientDeviceId : msg.senderDeviceId;
-    const list = state.dmMessagesCache.get(otherId) || loadDmBackup(otherId);
-    list.push(msg);
-    state.dmMessagesCache.set(otherId, list);
-    saveDmBackup(otherId, list);
+  socket.on("contacts:updated", (list) => {
+    if (!Array.isArray(list)) return;
+    state.contacts = list;
+    renderChatsList();
+    renderContactsTab();
+  });
 
-    state.dmSummaries[otherId] = {
-      text: msgPreviewText(msg),
-      timestamp: msg.timestamp,
-      senderDeviceId: msg.senderDeviceId,
-    };
-
-    const viewingThisDm = state.activeTab === "chat" && state.activeDmPeer?.deviceId === otherId;
-    if (viewingThisDm) {
-      appendMessage(msg);
-      scrollChatToBottom(msg.senderDeviceId === state.deviceId);
-      if (msg.senderDeviceId !== state.deviceId) socket.emit("chat:mark-read", { peerDeviceId: otherId });
-    } else if (msg.senderDeviceId !== state.deviceId) {
-      state.unreadDms.set(otherId, (state.unreadDms.get(otherId) || 0) + 1);
-      updateUnreadBadge();
-      playChime();
-      showToast(`💬 ${msg.senderName}: ${msgPreviewText(msg).slice(0, 35)}`);
+  socket.on("group:updated", (grp) => {
+    upsertGroup(grp);
+    if (state.activeChat?.targetType === "group" && state.activeChat.targetId === grp.id) {
+      el.convBarName.textContent = grp.name;
+      el.convBarSub.textContent = `${grp.members.length} members`;
+      updatePinnedBanner(grp.pinnedMessage || null);
     }
-    if (state.activeTab === "chats") renderChatsList();
   });
 
-  socket.on("chat:message-updated", ({ peerDeviceId, message }) => {
+  socket.on("chat:message", ({ targetType, targetId, message }) => {
     if (!message) return;
-    if (peerDeviceId) {
-      const otherId = state.activeDmPeer?.deviceId || peerDeviceId;
-      const list = state.dmMessagesCache.get(otherId) || loadDmBackup(otherId);
-      replaceOrAppendMessageInState(list, message);
-      state.dmMessagesCache.set(otherId, list);
-      saveDmBackup(otherId, list);
-      if (state.activeTab === "chat" && state.activeDmPeer) renderCurrentConversation();
+    const list = getCachedMessages(targetType, targetId);
+    if (!list.some((m) => m.id === message.id)) list.push(message);
+    state.messagesCache.set(threadKey(targetType, targetId), list);
+    saveThreadBackup(targetType, targetId, list);
+
+    if (targetType === "dm") {
+      state.dmSummaries[targetId] = {
+        text: msgPreviewText(message),
+        timestamp: message.timestamp,
+        senderPhone: message.senderPhone,
+      };
     } else {
-      replaceOrAppendMessageInState(state.groupMessages, message);
-      saveRoomBackup();
-      if (state.activeTab === "chat" && !state.activeDmPeer) renderCurrentConversation();
+      const grp = findGroup(targetId);
+      if (grp) {
+        grp.lastMessage = {
+          text: msgPreviewText(message),
+          senderName: message.senderName || "",
+          type: message.type,
+          timestamp: message.timestamp,
+        };
+      }
+    }
+
+    const viewingThis =
+      state.activeTab === "chat" &&
+      state.activeChat?.targetType === targetType &&
+      state.activeChat?.targetId === targetId;
+
+    if (viewingThis) {
+      appendMessage(message);
+      scrollChatToBottom(message.senderPhone === state.self?.phone);
+      if (message.senderPhone !== state.self?.phone) {
+        socket.emit("chat:mark-read", { targetType, targetId });
+      }
+    } else if (message.type !== "system" && message.senderPhone !== state.self?.phone) {
+      const key = threadKey(targetType, targetId);
+      state.unreadCounts.set(key, (state.unreadCounts.get(key) || 0) + 1);
+      updateUnreadBadge();
+      playChime();
+      showToast(`💬 ${message.senderName}: ${msgPreviewText(message).slice(0, 35)}`);
     }
     if (state.activeTab === "chats") renderChatsList();
   });
 
-  socket.on("chat:read-receipt", ({ peerDeviceId, readerId, msgIds }) => {
+  socket.on("chat:message-updated", ({ targetType, targetId, message }) => {
+    if (!message) return;
+    const list = getCachedMessages(targetType, targetId);
+    const idx = list.findIndex((m) => m.id === message.id);
+    if (idx >= 0) list[idx] = message;
+    else list.push(message);
+    state.messagesCache.set(threadKey(targetType, targetId), list);
+    saveThreadBackup(targetType, targetId, list);
+
+    if (
+      state.activeTab === "chat" &&
+      state.activeChat?.targetType === targetType &&
+      state.activeChat?.targetId === targetId
+    ) {
+      renderCurrentConversation();
+    }
+    if (state.activeTab === "chats") renderChatsList();
+  });
+
+  socket.on("chat:read-receipt", ({ targetType, targetId, readerPhone, msgIds }) => {
     if (!Array.isArray(msgIds) || !msgIds.length) return;
     const set = new Set(msgIds);
-    const list = peerDeviceId
-      ? state.dmMessagesCache.get(peerDeviceId) || []
-      : state.groupMessages;
+    const list = getCachedMessages(targetType, targetId);
     let changed = false;
     list.forEach((m) => {
       if (set.has(m.id)) {
         m.readBy = Array.isArray(m.readBy) ? m.readBy : [];
-        const r = readerId || peerDeviceId;
-        if (r && !m.readBy.includes(r)) {
-          m.readBy.push(r);
+        if (readerPhone && !m.readBy.includes(readerPhone)) {
+          m.readBy.push(readerPhone);
           changed = true;
         }
       }
     });
-    if (changed && state.activeTab === "chat") renderCurrentConversation();
+    if (
+      changed &&
+      state.activeTab === "chat" &&
+      state.activeChat?.targetType === targetType &&
+      state.activeChat?.targetId === targetId
+    ) {
+      renderCurrentConversation();
+    }
   });
 
-  socket.on("room:pinned", (pinned) => {
-    state.pinnedMessage = pinned;
-    updatePinnedBanner();
+  socket.on("group:pinned", ({ groupId, pinned }) => {
+    const grp = findGroup(groupId);
+    if (grp) grp.pinnedMessage = pinned;
+    if (state.activeChat?.targetType === "group" && state.activeChat.targetId === groupId) {
+      updatePinnedBanner(pinned);
+    }
   });
 
   socket.on("meetup:updated", (spot) => {
@@ -2240,22 +2341,17 @@
     if (!el.expenseModal.hidden) renderExpenses();
   });
 
-  socket.on("chat:typing", ({ id, name, isTyping }) => {
-    if (id === state.selfId) return;
-    if (isTyping) state.typingUsers.set(id, name);
-    else state.typingUsers.delete(id);
+  socket.on("chat:typing", ({ targetType, targetId, name, isTyping }) => {
+    const key = threadKey(targetType, targetId);
+    if (!state.typingUsers.has(key)) state.typingUsers.set(key, new Set());
+    const set = state.typingUsers.get(key);
+    if (isTyping) set.add(name);
+    else set.delete(name);
     updateTypingUI();
   });
 
-  socket.on("room:members", (payload) => {
-    if (!Array.isArray(payload?.members)) return;
-    state.members = payload.members;
-    state.maxSize = payload.maxSize || state.maxSize;
-    renderMembers();
-    if (state.activeTab === "chats") renderChatsList();
-  });
-
-  socket.on("call:state", (callState) => updateActiveCallBanner(callState || null));
+  // Intentionally NO "call chal rhi hai" banner! Just keep WebRTC peer sync clean.
+  socket.on("call:state", () => {});
   socket.on("call:peer-joined", ({ peer }) => {
     if (state.inCall && peer && peer.id !== state.selfId && !state.peers.has(peer.id)) {
       createPeerConnection(peer);
@@ -2267,8 +2363,7 @@
     if (!state.inCall || !from || !signal) return;
     let entry = state.peers.get(from);
     if (!entry) {
-      const m = state.members.find((x) => x.id === from) || { id: from, name: "Friend", color: "#2563eb" };
-      createPeerConnection(m);
+      createPeerConnection({ id: from, name: "Friend", color: "#2563eb" });
       entry = state.peers.get(from);
     }
     try {
@@ -2303,8 +2398,10 @@
   });
 
   setInterval(() => {
-    if (state.roomCode && state.members.some((m) => m.sharingLocation)) renderMembers();
+    if (state.self && state.contacts.some((c) => c.sharingLocation)) {
+      renderContactsTab();
+    }
   }, 15000);
 
-  initJoinForm();
+  initLoginForm();
 })();

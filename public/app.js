@@ -1267,7 +1267,7 @@
   // ===== PHONE CONTACTS AUTO-CONNECT & SMS/WHATSAPP INVITE =====
   function buildInviteMessage() {
     const url = window.location.origin;
-    return `Rathore app download karo! Hum sab mobile number se direct chat, call aur live location share kar rahe hain.\nDownload/Open: ${url}`;
+    return `RAJWADEE app download karo! Hum sab mobile number se direct chat, call aur live location share kar rahe hain.\nDownload/Open: ${url}`;
   }
 
   function renderContactResults(results) {
@@ -2072,7 +2072,7 @@
     const text = buildInviteMessage();
     try {
       if (navigator.share) {
-        await navigator.share({ title: "Rathore App", text });
+        await navigator.share({ title: "RAJWADEE App", text });
         return;
       }
     } catch {}

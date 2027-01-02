@@ -1291,5 +1291,5 @@ process.on("SIGINT", () => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Rathore server running on http://localhost:${PORT} (phone-contacts mode)`);
+  console.log(`RAJWADEE server running on http://localhost:${PORT} (phone-contacts mode)`);
 });

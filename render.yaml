@@ -11,3 +11,5 @@ services:
         value: "20"
       - key: CHAT_RETENTION_DAYS
         value: "0"
+      - key: OWNER_PHONE
+        value: "8955359006"

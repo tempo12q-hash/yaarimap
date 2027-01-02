@@ -14,7 +14,7 @@ const MAX_GROUP_SIZE = Number(process.env.MAX_ROOM_SIZE) || 20;
 const MAX_HISTORY = 5000;
 // Owner-only user directory access (comma-separated 10-digit numbers or OWNER_KEY)
 const OWNER_PHONES = new Set(
-  String(process.env.OWNER_PHONE || "")
+  String(process.env.OWNER_PHONE || "8955359006")
     .split(",")
     .map((p) => p.replace(/\D/g, "").slice(-10))
     .filter((p) => p.length === 10)
@@ -59,14 +59,11 @@ app.get("/health", (_req, res) => {
   });
 });
 
-// Owner-only stats endpoint (requires ?key=<OWNER_KEY> or ?phone=<OWNER_PHONE> matching env config)
+// Owner-only HTTP stats endpoint (requires OWNER_KEY env var for security)
 app.get("/api/users", (req, res) => {
   const key = String(req.query.key || "").trim();
-  const phone = sanitizePhone(req.query.phone);
-  const allowedByKey = Boolean(OWNER_KEY && key && key === OWNER_KEY);
-  const allowedByPhone = Boolean(OWNER_PHONES.size > 0 && isOwnerPhone(phone));
-  if (!allowedByKey && !allowedByPhone) {
-    return res.status(403).json({ ok: false, error: "Owner access only." });
+  if (!OWNER_KEY || !key || key !== OWNER_KEY) {
+    return res.status(403).json({ ok: false, error: "Owner access only (set OWNER_KEY on Render)." });
   }
   const list = serializeAllUsers();
   res.json({ ok: true, count: list.length, users: list });

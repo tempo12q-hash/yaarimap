@@ -106,6 +106,7 @@
     appScreen: $("app-screen"),
     joinForm: $("join-form"),
     nameInput: $("name-input"),
+    phoneInput: $("phone-input"),
     roomInput: $("room-input"),
     generateCodeBtn: $("generate-code-btn"),
     colorPicker: $("color-picker"),
@@ -161,6 +162,14 @@
     fitAllBtn: $("fit-all-btn"),
     mapEmptyBanner: $("map-empty-banner"),
     friendsList: $("friends-list"),
+    openContactsBtn: $("open-contacts-btn"),
+    saveMyPhoneBtn: $("save-my-phone-btn"),
+    contactsModal: $("contacts-modal"),
+    contactsCloseBtn: $("contacts-close-btn"),
+    pickContactsBtn: $("pick-contacts-btn"),
+    manualPhoneForm: $("manual-phone-form"),
+    manualPhoneInput: $("manual-phone-input"),
+    contactsResultsList: $("contacts-results-list"),
     openExpensesBtn: $("open-expenses-btn"),
     toggleSoundBtn: $("toggle-sound-btn"),
     setPinBtn: $("set-pin-btn"),
@@ -442,6 +451,7 @@
     checkAppLockOnStart();
 
     const savedName = localStorage.getItem("yaarimap_name") || "";
+    const savedPhone = localStorage.getItem("yaarimap_phone") || "";
     const savedRoom = localStorage.getItem("yaarimap_room") || "";
     const savedColor = localStorage.getItem("yaarimap_color");
     const hasJoined = localStorage.getItem("yaarimap_joined") === "1";
@@ -454,6 +464,7 @@
 
     initColorPicker();
     el.nameInput.value = savedName;
+    if (el.phoneInput) el.phoneInput.value = savedPhone;
     el.roomInput.value = (urlRoom || savedRoom).toUpperCase().slice(0, 16);
 
     el.generateCodeBtn.addEventListener("click", () => {
@@ -490,9 +501,12 @@
     if (!name) return showJoinError("Apna naam likhein.");
     if (roomCode.length < 3) return showJoinError("Room code kam se kam 3 characters ka hona chahiye.");
 
+    const phone = (el.phoneInput?.value || localStorage.getItem("yaarimap_phone") || "").trim();
+    if (phone) localStorage.setItem("yaarimap_phone", phone);
+
     socket.emit(
       "room:join",
-      { name, roomCode, color: state.selectedColor, deviceId: state.deviceId, silent },
+      { name, roomCode, phone, color: state.selectedColor, deviceId: state.deviceId, silent },
       (res) => {
         if (!res || !res.ok) {
           el.appScreen.hidden = true;
@@ -1319,6 +1333,131 @@
       el.expenseList.appendChild(row);
     });
   }
+
+  // ===== PHONE CONTACTS & INVITE (SMS / WHATSAPP) =====
+  function buildInviteMessage() {
+    const url = `${window.location.origin}/?room=${encodeURIComponent(state.roomCode)}`;
+    return `Rathore app download/join karo! Hum sab yahan chat aur live location share kar rahe hain.\nRoom Code: ${state.roomCode}\nLink: ${url}`;
+  }
+
+  function renderContactResults(results) {
+    el.contactsResultsList.innerHTML = "";
+    if (!results || !results.length) {
+      el.contactsResultsList.textContent = "Koi contact nahi mila.";
+      return;
+    }
+
+    const inviteMsg = buildInviteMessage();
+    results.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "expense-row";
+
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const title = document.createElement("strong");
+      title.textContent = item.name || item.rawPhone;
+      const sub = document.createElement("div");
+      sub.style.fontSize = "0.74rem";
+      sub.style.color = item.registered ? "#15803d" : "#64748b";
+      sub.textContent = item.registered
+        ? `${item.phone || item.rawPhone} • Rathore par hain ✅`
+        : `${item.rawPhone || item.phone} • App nahi hai`;
+      info.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "friend-actions";
+
+      if (item.registered && item.member && item.member.deviceId !== state.deviceId) {
+        const chatBtn = document.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "btn btn-primary btn-sm";
+        chatBtn.textContent = "Chat";
+        chatBtn.addEventListener("click", () => {
+          el.contactsModal.hidden = true;
+          openDmChat(item.member);
+        });
+        actions.appendChild(chatBtn);
+      } else if (item.phone) {
+        const smsLink = document.createElement("a");
+        smsLink.href = `sms:${encodeURIComponent(item.phone)}?body=${encodeURIComponent(inviteMsg)}`;
+        smsLink.className = "btn btn-secondary btn-sm";
+        smsLink.style.textDecoration = "none";
+        smsLink.textContent = "SMS";
+
+        const waNum = item.phone.length === 10 ? `91${item.phone}` : item.phone;
+        const waLink = document.createElement("a");
+        waLink.href = `https://wa.me/${waNum}?text=${encodeURIComponent(inviteMsg)}`;
+        waLink.target = "_blank";
+        waLink.rel = "noopener";
+        waLink.className = "btn btn-primary btn-sm";
+        waLink.style.textDecoration = "none";
+        waLink.textContent = "Invite";
+
+        actions.append(smsLink, waLink);
+      }
+
+      row.append(info, actions);
+      el.contactsResultsList.appendChild(row);
+    });
+  }
+
+  function checkAndDisplayContacts(list) {
+    socket.emit("contacts:check", { contacts: list }, (res) => {
+      if (!res?.ok) return showToast("Contacts check fail hua.");
+      renderContactResults(res.results || []);
+    });
+  }
+
+  el.openContactsBtn.addEventListener("click", () => {
+    el.contactsModal.hidden = false;
+  });
+  el.contactsCloseBtn.addEventListener("click", () => {
+    el.contactsModal.hidden = true;
+  });
+
+  el.saveMyPhoneBtn.addEventListener("click", () => {
+    const current = localStorage.getItem("yaarimap_phone") || "";
+    const entered = window.prompt("Apna 10-digit mobile number daalein:", current);
+    if (entered === null) return;
+    socket.emit("member:set-phone", { phone: entered.trim() }, (res) => {
+      if (!res?.ok) return showToast(res?.error || "Valid number daalein.");
+      localStorage.setItem("yaarimap_phone", res.phone);
+      showToast(`Mobile number saved: ${res.phone}`);
+    });
+  });
+
+  el.pickContactsBtn.addEventListener("click", async () => {
+    if ("contacts" in navigator && "ContactsManager" in window) {
+      try {
+        const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
+        const normalized = [];
+        for (const c of picked || []) {
+          const name = (c.name && c.name[0]) || "Contact";
+          for (const tel of c.tel || []) {
+            normalized.push({ name, phone: tel });
+          }
+        }
+        if (normalized.length > 0) {
+          checkAndDisplayContacts(normalized);
+        } else {
+          showToast("Koi number select nahi hua.");
+        }
+      } catch {
+        showToast("Contact access cancel ya deny ho gaya.");
+      }
+    } else {
+      showToast("Niche number type karke Check dabayein (is WebView mein picker unsupported hai).");
+      el.manualPhoneInput.focus();
+    }
+  });
+
+  el.manualPhoneForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const raw = el.manualPhoneInput.value.trim();
+    if (!raw) return;
+    checkAndDisplayContacts([{ name: raw, phone: raw }]);
+    el.manualPhoneInput.value = "";
+  });
 
   el.openExpensesBtn.addEventListener("click", () => {
     renderExpenses();

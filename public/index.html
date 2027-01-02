@@ -46,6 +46,11 @@
         </label>
 
         <label class="field">
+          <span>Mobile Number <small style="font-weight:400;color:#64748b;">(optional — contacts ke liye)</small></span>
+          <input id="phone-input" type="tel" maxlength="16" placeholder="Jaise: 9876543210" />
+        </label>
+
+        <label class="field">
           <span>Room Code</span>
           <div class="input-row">
             <input id="room-input" type="text" maxlength="16" placeholder="Jaise: GANG2026" required />
@@ -227,8 +232,12 @@
           </div>
 
           <div class="tools-row">
+            <button type="button" id="open-contacts-btn" class="btn btn-primary btn-sm">📱 Contacts</button>
             <button type="button" id="open-expenses-btn" class="btn btn-secondary btn-sm">💰 Split Bill</button>
             <button type="button" id="toggle-sound-btn" class="btn btn-secondary btn-sm">🔔 Sound: ON</button>
+          </div>
+          <div class="tools-row" style="grid-template-columns: repeat(2, 1fr);">
+            <button type="button" id="save-my-phone-btn" class="btn btn-secondary btn-sm">☎️ My Number</button>
             <button type="button" id="set-pin-btn" class="btn btn-secondary btn-sm">🔒 App Lock</button>
           </div>
 
@@ -309,6 +318,27 @@
         <button type="button" id="info-modal-close" class="icon-btn">✕</button>
       </div>
       <div id="info-modal-body" class="info-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- CONTACTS & INVITE MODAL -->
+  <div id="contacts-modal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-tall">
+      <div class="modal-header-row">
+        <h3>📱 Phone Contacts & Invite</h3>
+        <button type="button" id="contacts-close-btn" class="icon-btn">✕</button>
+      </div>
+      <div style="font-size:0.8rem;color:#64748b;line-height:1.4;">
+        Jinke paas app hai unse seedhe <strong>Chat</strong> karein, aur jinke paas nahi hai unko 1-tap <strong>SMS / WhatsApp</strong> se download invite bhejein.
+      </div>
+      <button type="button" id="pick-contacts-btn" class="btn btn-primary btn-block">
+        📇 Phone Contacts Chunein
+      </button>
+      <form id="manual-phone-form" class="expense-form" autocomplete="off">
+        <input id="manual-phone-input" type="tel" maxlength="16" placeholder="Mobile number (10 digit)" required />
+        <button type="submit" class="btn btn-secondary btn-sm">Check</button>
+      </form>
+      <div id="contacts-results-list" class="expense-list"></div>
     </div>
   </div>
 

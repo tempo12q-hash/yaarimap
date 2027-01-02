@@ -162,6 +162,13 @@ function sanitizeColor(raw, fallbackIndex = 0) {
   return AVATAR_COLORS[fallbackIndex % AVATAR_COLORS.length];
 }
 
+function sanitizePhone(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length < 10) return "";
+  // Normalize to last 10 digits for easy matching across +91 / 0 / plain numbers
+  return digits.slice(-10);
+}
+
 function sanitizeReply(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").slice(0, 64);
@@ -478,11 +485,13 @@ io.on("connection", (socket) => {
     }
 
     const color = sanitizeColor(payload.color, room.knownMembers.size);
+    const phone = sanitizePhone(payload.phone);
     const member = {
       id: socket.id,
       deviceId,
       name,
       color,
+      phone,
       location: existingOnline?.location || null,
       battery: existingOnline?.battery ?? null,
       joinedAt: Date.now(),
@@ -492,11 +501,13 @@ io.on("connection", (socket) => {
 
     room.members.set(socket.id, member);
     room.joinedDeviceIds.add(deviceId);
+    const prevKnown = room.knownMembers.get(deviceId);
     room.knownMembers.set(deviceId, {
       name,
       color,
+      phone: phone || prevKnown?.phone || "",
       lastSeen: Date.now(),
-      joinedAt: room.knownMembers.get(deviceId)?.joinedAt || Date.now(),
+      joinedAt: prevKnown?.joinedAt || Date.now(),
     });
     currentRoomCode = roomCode;
     socket.join(roomCode);
@@ -529,8 +540,74 @@ io.on("connection", (socket) => {
       meetupSpot: room.meetupSpot || null,
       expenses: room.expenses || [],
       activeCall: serializeCall(room),
-      self: { id: member.id, deviceId, name: member.name, color: member.color },
+      self: { id: member.id, deviceId, name: member.name, color: member.color, phone: member.phone || "" },
     });
+  });
+
+  // Update own mobile number
+  socket.on("member:set-phone", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false });
+    const room = rooms.get(currentRoomCode);
+    const member = room?.members.get(socket.id);
+    if (!room || !member) return respond({ ok: false });
+
+    const phone = sanitizePhone(payload.phone);
+    if (!phone) return respond({ ok: false, error: "Valid 10-digit mobile number daalein." });
+    member.phone = phone;
+    const known = room.knownMembers.get(member.deviceId) || { name: member.name, color: member.color, joinedAt: member.joinedAt };
+    known.phone = phone;
+    known.lastSeen = Date.now();
+    room.knownMembers.set(member.deviceId, known);
+    scheduleSave();
+    emitMembers(currentRoomCode, room);
+    respond({ ok: true, phone });
+  });
+
+  // Check which contact phone numbers are registered in this room or any room
+  socket.on("contacts:check", (payload = {}, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    if (!currentRoomCode) return respond({ ok: false, results: [] });
+    const room = rooms.get(currentRoomCode);
+    if (!room) return respond({ ok: false, results: [] });
+
+    const phoneMap = new Map();
+    for (const [devId, info] of room.knownMembers.entries()) {
+      if (info?.phone) {
+        phoneMap.set(info.phone, {
+          deviceId: devId,
+          name: info.name,
+          color: info.color,
+          inRoom: true,
+        });
+      }
+    }
+    for (const m of room.members.values()) {
+      if (m.phone) {
+        phoneMap.set(m.phone, {
+          deviceId: m.deviceId,
+          name: m.name,
+          color: m.color,
+          inRoom: true,
+          online: true,
+        });
+      }
+    }
+
+    const inputList = Array.isArray(payload.contacts) ? payload.contacts.slice(0, 100) : [];
+    const results = inputList.map((c) => {
+      const normalized = sanitizePhone(c?.phone);
+      const match = normalized ? phoneMap.get(normalized) : null;
+      return {
+        name: sanitizeName(c?.name) || normalized || "Contact",
+        rawPhone: String(c?.phone || "").trim().slice(0, 24),
+        phone: normalized,
+        registered: Boolean(match),
+        member: match || null,
+      };
+    });
+
+    respond({ ok: true, results });
   });
 
   // Group text message

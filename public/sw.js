@@ -1,4 +1,4 @@
-const CACHE_NAME = "yaarimap-v6";
+const CACHE_NAME = "yaarimap-v7";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

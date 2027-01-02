@@ -47,6 +47,20 @@ app.get("/health", (_req, res) => {
   });
 });
 
+// Public app stats: total registered users & phone numbers list
+app.get("/api/users", (_req, res) => {
+  const list = Array.from(users.values())
+    .map((u) => {
+      const pub = serializeUserPublic(u.phone);
+      return {
+        ...pub,
+        joinedAt: u.joinedAt || null,
+      };
+    })
+    .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || (b.lastSeen || 0) - (a.lastSeen || 0));
+  res.json({ ok: true, count: list.length, users: list });
+});
+
 const ALLOWED_MIME = {
   "image/jpeg": ".jpg",
   "image/jpg": ".jpg",
@@ -411,6 +425,15 @@ function serializeUserPublic(phone) {
   };
 }
 
+function serializeAllUsers() {
+  return Array.from(users.values())
+    .map((u) => ({
+      ...serializeUserPublic(u.phone),
+      joinedAt: u.joinedAt || null,
+    }))
+    .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || (b.lastSeen || 0) - (a.lastSeen || 0));
+}
+
 function serializeContactsFor(selfPhone) {
   const related = getRelatedPhones(selfPhone);
   const list = [];
@@ -633,6 +656,7 @@ io.on("connection", (socket) => {
 
     scheduleSave();
     notifyPresenceUpdate(phone);
+    io.emit("users:updated", { count: users.size, users: serializeAllUsers() });
 
     // Find any active call relevant to this user
     let relevantCall = null;
@@ -648,6 +672,7 @@ io.on("connection", (socket) => {
       selfId: socket.id,
       self: { phone: user.phone, name: user.name, color: user.color },
       contacts: serializeContactsFor(phone),
+      allUsers: serializeAllUsers(),
       groups: serializeGroupsFor(phone),
       dmSummaries: serializeDmSummariesFor(phone),
       meetupSpot: globalMeetupSpot,
@@ -655,6 +680,12 @@ io.on("connection", (socket) => {
       activeCall: relevantCall,
       totalRegisteredUsers: users.size,
     });
+  });
+
+  // Fetch all registered app users (count + name + phone + online status)
+  socket.on("users:list", (_payload, ack) => {
+    const respond = typeof ack === "function" ? ack : () => {};
+    respond({ ok: true, count: users.size, users: serializeAllUsers() });
   });
 
   // Check & auto-connect phone contacts against ALL registered users on the server
@@ -826,27 +857,59 @@ io.on("connection", (socket) => {
 
   // ===== SEND MESSAGE (DM OR GROUP) =====
   function handleSendMessage(me, payload, msgObj, respond) {
+    // Allow client-generated ID for idempotent retries (prevents duplicate messages)
+    const clientId = String(payload.clientId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    if (clientId) msgObj.id = clientId;
+
     if (payload.targetType === "group") {
       const grp = groups.get(payload.targetId);
       if (!grp || !grp.members.includes(me.phone)) return respond({ ok: false, error: "Group nahi mila." });
-      pushGroupMessage(grp, msgObj);
-      for (const mp of grp.members) {
-        emitToPhone(mp, "chat:message", { targetType: "group", targetId: grp.id, message: msgObj });
+      if (!grp.messages.some((m) => m.id === msgObj.id)) {
+        pushGroupMessage(grp, msgObj);
+        saveDbNow();
+        for (const mp of grp.members) {
+          emitToPhone(mp, "chat:message", { targetType: "group", targetId: grp.id, message: msgObj });
+        }
       }
-      return respond({ ok: true, id: msgObj.id });
+      return respond({ ok: true, id: msgObj.id, message: msgObj });
     }
 
     const peerPhone = sanitizePhone(payload.targetId);
     if (!peerPhone || peerPhone === me.phone) return respond({ ok: false, error: "Invalid contact." });
-    if (!users.has(peerPhone)) return respond({ ok: false, error: "Yeh number app par register nahi hai. Invite bhejein!" });
+
+    // Never silently drop a DM even if recipient hasn't re-logged in after a server restart!
+    let createdStub = false;
+    if (!users.has(peerPhone)) {
+      users.set(peerPhone, {
+        phone: peerPhone,
+        name: sanitizeName(payload.peerName) || peerPhone,
+        color: sanitizeColor("", users.size),
+        deviceId: "",
+        contacts: [me.phone],
+        lastSeen: Date.now(),
+        joinedAt: Date.now(),
+      });
+      createdStub = true;
+    }
+
+    const key = getDmKey(me.phone, peerPhone);
+    const prevLen = (dms.get(key) || []).length;
+    const existingList = dms.get(key) || [];
+    const alreadyExists = existingList.some((m) => m.id === msgObj.id);
 
     addContactMutual(me.phone, peerPhone);
-    const key = getDmKey(me.phone, peerPhone);
     msgObj.recipientPhone = peerPhone;
-    pushDmMessage(key, msgObj);
-    emitToPhone(me.phone, "chat:message", { targetType: "dm", targetId: peerPhone, message: msgObj });
-    emitToPhone(peerPhone, "chat:message", { targetType: "dm", targetId: me.phone, message: msgObj });
-    respond({ ok: true, id: msgObj.id });
+    if (!alreadyExists) {
+      pushDmMessage(key, msgObj);
+      saveDbNow();
+      emitToPhone(me.phone, "chat:message", { targetType: "dm", targetId: peerPhone, message: msgObj });
+      emitToPhone(peerPhone, "chat:message", { targetType: "dm", targetId: me.phone, message: msgObj });
+    }
+    if (prevLen === 0 || createdStub) {
+      emitToPhone(me.phone, "contacts:updated", serializeContactsFor(me.phone));
+      emitToPhone(peerPhone, "contacts:updated", serializeContactsFor(peerPhone));
+    }
+    respond({ ok: true, id: msgObj.id, message: msgObj });
   }
 
   socket.on("chat:send", (payload = {}, ack) => {

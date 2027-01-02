@@ -47,6 +47,8 @@
     selfId: null,
     self: null, // { phone, name, color }
     contacts: [], // array of userPublic objects (includes self + related/connected contacts)
+    allUsers: [], // every registered user on the app (count + name + phone)
+    outbox: loadJson("rathore_outbox", []), // queued messages awaiting server ack
     groups: [], // array of groupSummary objects
     dmSummaries: {}, // peerPhone -> { text, timestamp, senderPhone }
     messagesCache: new Map(), // `${targetType}:${targetId}` -> msg[]
@@ -109,6 +111,7 @@
     colorPicker: $("color-picker"),
     joinError: $("join-error"),
     headerUserPhone: $("header-user-phone"),
+    headerUsersCount: $("header-users-count"),
     connectionDot: $("connection-dot"),
     headerContactsBtn: $("header-contacts-btn"),
     locationToggleBtn: $("location-toggle-btn"),
@@ -162,6 +165,8 @@
     setPinBtn: $("set-pin-btn"),
     installPwaBtn: $("install-pwa-btn"),
     friendsList: $("friends-list"),
+    allUsersCountBadge: $("all-users-count-badge"),
+    allUsersList: $("all-users-list"),
     navBtns: Array.from(document.querySelectorAll(".nav-btn")),
     tabPanels: {
       chats: $("tab-chats"),
@@ -497,6 +502,7 @@
         state.selfId = res.selfId;
         state.self = res.self;
         state.contacts = res.contacts || [];
+        state.allUsers = Array.isArray(res.allUsers) ? res.allUsers : [];
         state.groups = res.groups || [];
         state.dmSummaries = res.dmSummaries || {};
         state.meetupSpot = res.meetupSpot || null;
@@ -509,8 +515,28 @@
 
         renderChatsList();
         renderContactsTab();
-        if (state.activeTab === "chat" && state.activeChat) {
-          renderCurrentConversation();
+        renderAllUsersSection();
+        flushOutbox();
+
+        // Resync currently open conversation so no messages sent while offline are ever missed!
+        if (state.activeChat) {
+          const cur = state.activeChat;
+          socket.emit("chat:open", { targetType: cur.targetType, targetId: cur.targetId }, (openRes) => {
+            if (!openRes?.ok) return;
+            const merged = mergeMessages(
+              getCachedMessages(cur.targetType, cur.targetId),
+              openRes.messages || []
+            );
+            state.messagesCache.set(threadKey(cur.targetType, cur.targetId), merged);
+            saveThreadBackup(cur.targetType, cur.targetId, merged);
+            if (
+              state.activeTab === "chat" &&
+              state.activeChat?.targetType === cur.targetType &&
+              state.activeChat?.targetId === cur.targetId
+            ) {
+              renderCurrentConversation();
+            }
+          });
         }
 
         reportBattery();
@@ -564,6 +590,13 @@
       }, 60);
     } else if (tabName === "friends") {
       renderContactsTab();
+      renderAllUsersSection();
+      socket.emit("users:list", {}, (res) => {
+        if (res?.ok && Array.isArray(res.users)) {
+          state.allUsers = res.users;
+          renderAllUsersSection();
+        }
+      });
     } else if (tabName === "chat") {
       scrollChatToBottom(false);
     }
@@ -918,6 +951,10 @@
   el.actDelete.addEventListener("click", () => {
     const m = state.actionTargetMsg;
     if (!m || !state.activeChat) return;
+    if (!window.confirm("Kya aap yeh message sabke liye delete karna chahte hain?")) {
+      closeActionSheet();
+      return;
+    }
     socket.emit("chat:delete", {
       targetType: state.activeChat.targetType,
       targetId: state.activeChat.targetId,
@@ -1093,9 +1130,14 @@
 
     if (isSelf && !msg.deleted) {
       const tick = document.createElement("span");
-      const othersRead = (msg.readBy || []).some((p) => p !== state.self?.phone);
-      tick.className = `msg-tick${othersRead ? " read" : ""}`;
-      tick.textContent = othersRead ? "✓✓" : "✓";
+      if (msg.pending) {
+        tick.className = "msg-tick";
+        tick.textContent = "⏳";
+      } else {
+        const othersRead = (msg.readBy || []).some((p) => p !== state.self?.phone);
+        tick.className = `msg-tick${othersRead ? " read" : ""}`;
+        tick.textContent = othersRead ? "✓✓" : "✓";
+      }
       metaRow.appendChild(tick);
     }
 
@@ -1636,6 +1678,110 @@
       }
     );
   });
+
+  // ===== ALL REGISTERED USERS (App Downloads & Numbers Viewer) =====
+  function renderAllUsersSection() {
+    const list = Array.isArray(state.allUsers) ? state.allUsers : [];
+    const total = list.length;
+    if (el.headerUsersCount) {
+      el.headerUsersCount.textContent = total > 0 ? `• ${total} user${total === 1 ? "" : "s"}` : "";
+    }
+    if (el.allUsersCountBadge) {
+      el.allUsersCountBadge.textContent = `${total} total`;
+    }
+    if (!el.allUsersList) return;
+    el.allUsersList.innerHTML = "";
+    if (!total) {
+      el.allUsersList.textContent = "Abhi koi user register nahi hua.";
+      return;
+    }
+
+    list.forEach((u) => {
+      const card = document.createElement("div");
+      card.className = "friend-card";
+      const info = document.createElement("div");
+      info.className = "friend-info";
+
+      const av = document.createElement("div");
+      av.className = "avatar";
+      av.style.background = u.color || "#2563eb";
+      av.textContent = getInitials(u.name);
+
+      const tw = document.createElement("div");
+      const nd = document.createElement("div");
+      nd.className = "friend-name";
+      nd.textContent = u.phone === state.self?.phone ? `${u.name} (Aap)` : u.name;
+      const sd = document.createElement("div");
+      sd.className = `friend-status${u.online ? " sharing" : ""}`;
+      sd.textContent = `${u.phone} • ${u.online ? "Online 🟢" : u.lastSeen ? `Last seen ${formatAgo(u.lastSeen)}` : "Offline"}`;
+      tw.append(nd, sd);
+      info.append(av, tw);
+      card.appendChild(info);
+
+      if (u.phone && u.phone !== state.self?.phone) {
+        const actions = document.createElement("div");
+        actions.className = "friend-actions";
+        const chatBtn = document.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "btn btn-primary btn-sm";
+        chatBtn.textContent = "Chat";
+        chatBtn.addEventListener("click", () => openDmChat(u));
+        actions.appendChild(chatBtn);
+        card.appendChild(actions);
+      }
+      el.allUsersList.appendChild(card);
+    });
+  }
+
+  // ===== RELIABLE MESSAGE OUTBOX (Zero Lost Messages) =====
+  function saveOutbox() {
+    saveJson("rathore_outbox", state.outbox.slice(-100));
+  }
+
+  function deliverOutboxItem(item) {
+    if (!item || !socket.connected) return;
+    socket.emit(
+      "chat:send",
+      {
+        clientId: item.clientId,
+        targetType: item.targetType,
+        targetId: item.targetId,
+        peerName: item.peerName || "",
+        text: item.text,
+        replyTo: item.replyTo || null,
+      },
+      (res) => {
+        if (res && res.ok) {
+          state.outbox = state.outbox.filter((x) => x.clientId !== item.clientId);
+          saveOutbox();
+          const list = getCachedMessages(item.targetType, item.targetId);
+          const idx = list.findIndex((m) => m.id === item.clientId);
+          if (idx >= 0) {
+            list[idx] = res.message ? { ...res.message, pending: false } : { ...list[idx], pending: false };
+          } else if (res.message) {
+            list.push({ ...res.message, pending: false });
+          }
+          state.messagesCache.set(threadKey(item.targetType, item.targetId), list);
+          saveThreadBackup(item.targetType, item.targetId, list);
+          if (
+            state.activeTab === "chat" &&
+            state.activeChat?.targetType === item.targetType &&
+            state.activeChat?.targetId === item.targetId
+          ) {
+            renderCurrentConversation();
+          }
+        } else if (res && res.error) {
+          showToast(res.error);
+        }
+      }
+    );
+  }
+
+  function flushOutbox() {
+    if (!state.outbox.length || !socket.connected) return;
+    const copy = state.outbox.slice();
+    copy.forEach((item) => deliverOutboxItem(item));
+  }
 
   // ===== CONTACTS TAB & MAP =====
   function renderContactsTab() {
@@ -2244,17 +2390,59 @@
       return;
     }
 
-    socket.emit("chat:send", {
-      targetType: state.activeChat.targetType,
-      targetId: state.activeChat.targetId,
+    const clientId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const targetType = state.activeChat.targetType;
+    const targetId = state.activeChat.targetId;
+    const peerName = state.activeChat.name || "";
+    const replySnapshot = state.replyTo ? { ...state.replyTo } : null;
+
+    const optimisticMsg = {
+      id: clientId,
+      type: "text",
+      senderPhone: state.self?.phone || "",
+      senderName: state.self?.name || "Aap",
+      senderColor: state.self?.color || "#16a34a",
       text,
-      replyTo: state.replyTo,
-    });
+      replyTo: replySnapshot,
+      reactions: {},
+      readBy: [state.self?.phone || ""],
+      pending: true,
+      timestamp: Date.now(),
+    };
+
+    const list = getCachedMessages(targetType, targetId);
+    list.push(optimisticMsg);
+    state.messagesCache.set(threadKey(targetType, targetId), list);
+    saveThreadBackup(targetType, targetId, list);
+    appendMessage(optimisticMsg);
+    scrollChatToBottom(true);
+
+    if (targetType === "dm") {
+      state.dmSummaries[targetId] = {
+        text: msgPreviewText(optimisticMsg),
+        timestamp: optimisticMsg.timestamp,
+        senderPhone: optimisticMsg.senderPhone,
+      };
+    }
+
+    const outboxItem = {
+      clientId,
+      targetType,
+      targetId,
+      peerName,
+      text,
+      replyTo: replySnapshot,
+      timestamp: optimisticMsg.timestamp,
+    };
+    state.outbox.push(outboxItem);
+    saveOutbox();
+    deliverOutboxItem(outboxItem);
+
     el.chatInput.value = "";
     clearReply();
     socket.emit("chat:typing", {
-      targetType: state.activeChat.targetType,
-      targetId: state.activeChat.targetId,
+      targetType,
+      targetId,
       isTyping: false,
     });
   });
@@ -2297,6 +2485,13 @@
     if (state.activeTab === "friends" || state.map) renderContactsTab();
   });
 
+  socket.on("users:updated", (payload) => {
+    if (Array.isArray(payload?.users)) {
+      state.allUsers = payload.users;
+      renderAllUsersSection();
+    }
+  });
+
   socket.on("contacts:updated", (list) => {
     if (!Array.isArray(list)) return;
     state.contacts = list;
@@ -2316,7 +2511,14 @@
   socket.on("chat:message", ({ targetType, targetId, message }) => {
     if (!message) return;
     const list = getCachedMessages(targetType, targetId);
-    if (!list.some((m) => m.id === message.id)) list.push(message);
+    const existingIdx = list.findIndex((m) => m.id === message.id);
+    let wasPending = false;
+    if (existingIdx >= 0) {
+      wasPending = Boolean(list[existingIdx].pending);
+      list[existingIdx] = { ...message, pending: false };
+    } else {
+      list.push({ ...message, pending: false });
+    }
     state.messagesCache.set(threadKey(targetType, targetId), list);
     saveThreadBackup(targetType, targetId, list);
 
@@ -2326,6 +2528,17 @@
         timestamp: message.timestamp,
         senderPhone: message.senderPhone,
       };
+      // Ensure brand-new sender immediately appears in Chats list
+      if (targetId && targetId !== state.self?.phone && !findContact(targetId)) {
+        state.contacts.push({
+          phone: targetId,
+          name: message.senderName || targetId,
+          color: message.senderColor || "#2563eb",
+          online: true,
+          lastSeen: Date.now(),
+          sharingLocation: false,
+        });
+      }
     } else {
       const grp = findGroup(targetId);
       if (grp) {
@@ -2344,12 +2557,16 @@
       state.activeChat?.targetId === targetId;
 
     if (viewingThis) {
-      appendMessage(message);
-      scrollChatToBottom(message.senderPhone === state.self?.phone);
+      if (existingIdx >= 0 || wasPending) {
+        renderCurrentConversation();
+      } else {
+        appendMessage({ ...message, pending: false });
+        scrollChatToBottom(message.senderPhone === state.self?.phone);
+      }
       if (message.senderPhone !== state.self?.phone) {
         socket.emit("chat:mark-read", { targetType, targetId });
       }
-    } else if (message.type !== "system" && message.senderPhone !== state.self?.phone) {
+    } else if (existingIdx < 0 && message.type !== "system" && message.senderPhone !== state.self?.phone) {
       const key = threadKey(targetType, targetId);
       state.unreadCounts.set(key, (state.unreadCounts.get(key) || 0) + 1);
       updateUnreadBadge();
@@ -2474,6 +2691,43 @@
     await state.deferredInstallPrompt.userChoice;
     state.deferredInstallPrompt = null;
     el.installPwaBtn.hidden = true;
+  });
+
+  // Sync automatically whenever user returns to the app
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (!socket.connected) {
+      socket.connect();
+      return;
+    }
+    if (localStorage.getItem("rathore_logged_in") === "1") {
+      flushOutbox();
+      socket.emit("users:list", {}, (res) => {
+        if (res?.ok && Array.isArray(res.users)) {
+          state.allUsers = res.users;
+          renderAllUsersSection();
+        }
+      });
+      if (state.activeChat) {
+        const cur = state.activeChat;
+        socket.emit("chat:open", { targetType: cur.targetType, targetId: cur.targetId }, (openRes) => {
+          if (!openRes?.ok) return;
+          const merged = mergeMessages(
+            getCachedMessages(cur.targetType, cur.targetId),
+            openRes.messages || []
+          );
+          state.messagesCache.set(threadKey(cur.targetType, cur.targetId), merged);
+          saveThreadBackup(cur.targetType, cur.targetId, merged);
+          if (
+            state.activeTab === "chat" &&
+            state.activeChat?.targetType === cur.targetType &&
+            state.activeChat?.targetId === cur.targetId
+          ) {
+            renderCurrentConversation();
+          }
+        });
+      }
+    }
   });
 
   setInterval(() => {
